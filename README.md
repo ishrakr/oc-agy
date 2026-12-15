@@ -1,6 +1,6 @@
-# opencode-antigravity-acp
+# oc-agy-acp
 
-[![CI](https://github.com/ishrakr/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/ishrakr/opencode-antigravity-acp/actions/workflows/ci.yml)
+[![CI](https://github.com/ishrakr/oc-agy-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/ishrakr/oc-agy-acp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 Use **Google Antigravity** as the agent inside **OpenCode** (Desktop, CLI and OpenChamber), the way T3 Code and Zed run it: OpenCode starts Google's official `agy acp` server and shows its replies, tool calls, diffs and questions. Antigravity owns the conversation, its tools and its sign-in.
@@ -29,7 +29,7 @@ Use **Google Antigravity** as the agent inside **OpenCode** (Desktop, CLI and Op
 2. Install the plugin and restart OpenCode:
 
    ```bash
-   opencode plugin add github:ishrakr/opencode-antigravity-acp
+   opencode plugin add github:ishrakr/oc-agy-acp
    opencode service restart
    ```
 
@@ -38,7 +38,7 @@ Use **Google Antigravity** as the agent inside **OpenCode** (Desktop, CLI and Op
 To add another Google account:
 
 ```bash
-npx --package=github:ishrakr/opencode-antigravity-acp oc-agy-acp add "Work"
+npx --package=github:ishrakr/oc-agy-acp oc-agy-acp add "Work"
 ```
 
 ![Terminal output for oc-agy-acp list and help with example accounts](./assets/oc-agy-acp.png)

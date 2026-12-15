@@ -1,4 +1,4 @@
-# Contributing to `opencode-antigravity-acp`
+# Contributing to `oc-agy-acp`
 
 Thanks for your interest in contributing!
 
@@ -7,8 +7,8 @@ Thanks for your interest in contributing!
 1. Clone the repository and install dependencies with [Bun](https://bun.sh):
 
    ```bash
-   git clone https://github.com/ishrakr/opencode-antigravity-acp.git
-   cd opencode-antigravity-acp
+   git clone https://github.com/ishrakr/oc-agy-acp.git
+   cd oc-agy-acp
    bun install
    ```
 

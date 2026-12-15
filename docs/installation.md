@@ -51,21 +51,21 @@ $env:AGY_BIN = "$env:LOCALAPPDATA\agy\bin\agy.exe"
 ### From GitHub (recommended)
 
 ```bash
-opencode plugin add github:ishrakr/opencode-antigravity-acp
+opencode plugin add github:ishrakr/oc-agy-acp
 opencode service restart
 ```
 
 To pin a commit, add it after `#`:
 
 ```bash
-opencode plugin add github:ishrakr/opencode-antigravity-acp#26832e1
+opencode plugin add github:ishrakr/oc-agy-acp#beb8af1
 ```
 
 This adds an entry to the `plugins` list of your global `opencode.json`:
 
 ```jsonc
 {
-  "plugins": ["github:ishrakr/opencode-antigravity-acp"]
+  "plugins": ["github:ishrakr/oc-agy-acp"]
 }
 ```
 
@@ -75,7 +75,7 @@ To pass options, such as a [sign-in method](./sign-in.md), use the object form i
 {
   "plugins": [
     {
-      "package": "github:ishrakr/opencode-antigravity-acp",
+      "package": "github:ishrakr/oc-agy-acp",
       "options": { "authMethod": "oauth-personal" }
     }
   ]
@@ -96,7 +96,7 @@ opencode service restart
 OpenCode loads plugins placed in `~/.config/opencode/plugins/`. Nothing needs building: the GUI bundle and the `oc-agy-acp` command are committed.
 
 ```bash
-git clone https://github.com/ishrakr/opencode-antigravity-acp ~/.config/opencode/plugins/opencode-antigravity-acp
+git clone https://github.com/ishrakr/oc-agy-acp ~/.config/opencode/plugins/oc-agy-acp
 opencode service restart
 ```
 
@@ -115,13 +115,13 @@ The plugin ships `oc-agy-acp` for [account management](./accounts.md). Run it in
 
 ```bash
 # Without installing anything
-npx --package=github:ishrakr/opencode-antigravity-acp oc-agy-acp list
+npx --package=github:ishrakr/oc-agy-acp oc-agy-acp list
 
 # From a clone
-node /path/to/opencode-antigravity-acp/bin/oc-agy-acp.js list
+node /path/to/oc-agy-acp/bin/oc-agy-acp.js list
 
 # Installed globally, then just: oc-agy-acp list
-npm install -g github:ishrakr/opencode-antigravity-acp
+npm install -g github:ishrakr/oc-agy-acp
 ```
 
 ## Updating
@@ -130,7 +130,7 @@ Update the plugin:
 
 ```bash
 opencode plugin update            # npm installs
-opencode plugin add github:ishrakr/opencode-antigravity-acp   # GitHub installs: add it again
+opencode plugin add github:ishrakr/oc-agy-acp   # GitHub installs: add it again
 opencode service restart
 ```
 
@@ -145,7 +145,7 @@ If you use OpenChamber, add the quota extension to see each account's remaining 
 ## Uninstalling
 
 ```bash
-opencode plugin remove github:ishrakr/opencode-antigravity-acp
+opencode plugin remove github:ishrakr/oc-agy-acp
 opencode service restart
 ```
 

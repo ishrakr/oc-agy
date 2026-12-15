@@ -10,7 +10,7 @@ Set in the plugin's entry in `opencode.json(c)`:
 {
   "plugins": [
     {
-      "package": "github:ishrakr/opencode-antigravity-acp",
+      "package": "github:ishrakr/oc-agy-acp",
       "options": { "authMethod": "oauth-personal" }
     }
   ]

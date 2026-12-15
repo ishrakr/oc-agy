@@ -6,11 +6,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ishrakr/opencode-antigravity-acp.git"
+    "url": "https://github.com/ishrakr/oc-agy-acp.git"
   },
-  "homepage": "https://github.com/ishrakr/opencode-antigravity-acp#readme",
+  "homepage": "https://github.com/ishrakr/oc-agy-acp#readme",
   "bugs": {
-    "url": "https://github.com/ishrakr/opencode-antigravity-acp/issues"
+    "url": "https://github.com/ishrakr/oc-agy-acp/issues"
   },
   "keywords": [
     "opencode",

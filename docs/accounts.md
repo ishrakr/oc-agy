@@ -12,7 +12,7 @@ Like T3 Code, the plugin can run several Google accounts side by side.
 oc-agy-acp add "Work"
 ```
 
-(Not installed? Use `npx --package=github:ishrakr/opencode-antigravity-acp oc-agy-acp add "Work"`, or `node bin/oc-agy-acp.js add "Work"` from a clone. See [Installation](./installation.md#the-oc-agy-acp-command).)
+(Not installed? Use `npx --package=github:ishrakr/oc-agy-acp oc-agy-acp add "Work"`, or `node bin/oc-agy-acp.js add "Work"` from a clone. See [Installation](./installation.md#the-oc-agy-acp-command).)
 
 1. `agy` prints a Google sign-in link. Open it on any device.
 2. Sign in with the Google account you want for "Work".

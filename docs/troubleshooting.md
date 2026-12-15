@@ -76,7 +76,7 @@ Open **Settings → Extensions** in OpenChamber and allow the Antigravity quota 
 
 ## Reporting a bug
 
-Open an issue at [github.com/ishrakr/opencode-antigravity-acp/issues](https://github.com/ishrakr/opencode-antigravity-acp/issues) with:
+Open an issue at [github.com/ishrakr/oc-agy-acp/issues](https://github.com/ishrakr/oc-agy-acp/issues) with:
 
 - `opencode --version`, `agy --version`, and the plugin version or commit,
 - the sign-in method and whether the session used an extra account,
