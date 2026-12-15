@@ -83,7 +83,8 @@ async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
 
 describe("resolveAgyBinary & missing binary handling", () => {
   test("respects AGY_BIN env override", () => {
-    expect(resolveAgyBinary({ AGY_BIN: " /custom/path/agy " })).toBe("/custom/path/agy")
+    const binary = path.resolve("custom path", process.platform === "win32" ? "agy.exe" : "agy")
+    expect(resolveAgyBinary({ AGY_BIN: ` ${binary} ` })).toBe(binary)
   })
 
   test("finds executable agy on PATH when present", () => {
@@ -98,9 +99,25 @@ describe("resolveAgyBinary & missing binary handling", () => {
     }
   })
 
+  test("finds the official Windows install ahead of batch wrappers", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy path "))
+    try {
+      const bin = path.join(root, "agy", "bin")
+      fs.mkdirSync(bin, { recursive: true })
+      fs.writeFileSync(path.join(root, "agy.cmd"), "")
+      const native = path.join(bin, "agy.exe")
+      fs.writeFileSync(native, "", { mode: 0o755 })
+      expect(resolveAgyBinary({ Path: root, LOCALAPPDATA: root }, "win32")).toBe(native)
+      expect(resolveAgyBinary({ Path: `${root};"${bin}"` }, "win32")).toBe(native)
+      expect(() => resolveAgyBinary({ AGY_BIN: "agy.cmd" }, "win32")).toThrow(/agy.exe/)
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test("discoverAcpModels throws AgyNotFoundError on missing binary", async () => {
     await expect(
-      discoverAcpModels("/tmp", { binaryPath: "/nonexistent/path/agy-missing-bin" }),
+      discoverAcpModels(os.tmpdir(), { binaryPath: path.join(os.tmpdir(), "agy-missing-bin") }),
     ).rejects.toBeInstanceOf(AgyNotFoundError)
   })
 })
@@ -127,7 +144,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
       const lm = bridge.createLanguageModel("gemini-4-neon")
       const { stream } = await lm.doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "Check the tool result" }] }],
-        headers: { "x-opencode-session-id": "ses-native-tools" },
+        headers: { "x-opencode-session-id": "ses-native-tools", "x-opencode-request-kind": "primary" },
       })
       return await readAllParts(stream)
     } finally {
@@ -298,6 +315,17 @@ describe("Antigravity tool display (shapes recorded from agy 1.5.14)", () => {
     expect(diff).toContain("@@ -15,6 +15,6 @@\n line 15\n line 16\n line 17\n-line 18\n+LINE 18\n")
   })
 
+  test("renders Windows drive and UNC paths with relative, CRLF-free diff headers", () => {
+    for (const root of ["C:\\My Project", "\\\\server\\share\\repo"]) {
+      const diff = describeAcpToolResult({
+        sessionUpdate: "tool_call_update",
+        content: [{ type: "diff", path: `${root}\\src\\app.ts`, oldText: "a\r\n", newText: "b\r\n" }],
+      }, root.toLowerCase())
+      expect(diff).toContain("Index: src/app.ts\n")
+      expect(diff).toContain("-a\n+b\n")
+    }
+  })
+
   test("history sanitizer flattens Antigravity tools, also without the marker OpenCode drops for other providers", () => {
     for (const name of ["antigravity.shell", "antigravity.read", "read"]) {
       const msgs: any[] = [
@@ -355,7 +383,7 @@ describe("Antigravity tool display (shapes recorded from agy 1.5.14)", () => {
     try {
       const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "edit" }] }],
-        headers: { "x-opencode-session-id": "ses-display" },
+        headers: { "x-opencode-session-id": "ses-display", "x-opencode-request-kind": "primary" },
       } as any)
       const parts = await readAllParts(stream)
       const call = parts.find((p) => p.type === "tool-call")
@@ -434,7 +462,7 @@ describe("Antigravity native choice questions and prompt outcomes", () => {
     try {
       const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
-        headers: { "x-opencode-session-id": "ses-usage-agy" },
+        headers: { "x-opencode-session-id": "ses-usage-agy", "x-opencode-request-kind": "primary" },
       } as any)
       const finish = (await readAllParts(stream)).find((p) => p.type === "finish")
       expect(finish.usage.inputTokens).toEqual({ total: 39594, noCache: 16513, cacheRead: 23081, cacheWrite: 0 })
@@ -463,7 +491,7 @@ describe("Antigravity native choice questions and prompt outcomes", () => {
     try {
       const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
-        headers: { "x-opencode-session-id": "ses-refusal" },
+        headers: { "x-opencode-session-id": "ses-refusal", "x-opencode-request-kind": "primary" },
       } as any)
       const parts = await readAllParts(stream)
       expect(parts.some((p) => p.type === "error")).toBe(false)
@@ -499,7 +527,7 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
 
     const res = await cachedLm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-      headers: { "x-opencode-session-id": "sess-1" },
+      headers: { "x-opencode-session-id": "sess-1", "x-opencode-request-kind": "primary" },
     } as any)
     const parts = await readAllParts(res.stream)
     expect(parts.some((p) => p.type === "error")).toBe(false)
@@ -570,7 +598,7 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const res = await lm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
-      headers: { "x-opencode-session-id": "sess-missing" },
+      headers: { "x-opencode-session-id": "sess-missing", "x-opencode-request-kind": "primary" },
     } as any)
     const parts = await readAllParts(res.stream)
     expect(parts.some((p) => p.type === "error")).toBe(false)
@@ -851,6 +879,19 @@ describe("History sanitizer & single-provider sessions", () => {
       expect(parts.find((p) => p.type === "finish")?.providerMetadata?.["antigravity-acp"]?.localStatus).toBe(true)
     }
     expect(ensureCalls).toBe(0)
+    const primary = { "x-opencode-session-id": "aux-sess", "x-opencode-request-kind": "primary" }
+    for (const input of [
+      { prompt, headers: { "x-opencode-session-id": "aux-sess" } },
+      { prompt, headers: { "x-opencode-request-kind": "primary" } },
+      { prompt: [], headers: primary },
+      { prompt: [...prompt, { role: "tool", content: [] }], headers: primary },
+      { prompt: [{ role: "user", content: [{ type: "text", text: "The server restarted while you were working. Continue." }] }], headers: primary },
+      { prompt, headers: primary, abortSignal: AbortSignal.abort() },
+    ]) {
+      const parts = await readAllParts((await lm.doStream(input as any)).stream)
+      expect(parts.at(-1).providerMetadata["antigravity-acp"].localStatus).toBe(true)
+    }
+    expect(ensureCalls).toBe(0)
     await bridge.disposeAll()
   })
 
@@ -881,7 +922,7 @@ describe("History sanitizer & single-provider sessions", () => {
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const res = await lm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
-      headers: { "x-opencode-session-id": "auth-sess" },
+      headers: { "x-opencode-session-id": "auth-sess", "x-opencode-request-kind": "primary" },
     } as any)
     await readAllParts(res.stream)
     expect(seen).toEqual([{ method: "gemini-api-key", apiKey: "k" }])
@@ -919,7 +960,7 @@ describe("History sanitizer & single-provider sessions", () => {
         { role: "assistant", content: [{ type: "text", text: "foreign reply" }] },
         { role: "user", content: [{ type: "text", text: "continue in ACP" }] },
       ],
-      headers: { "x-opencode-session-id": "locked-sess" },
+      headers: { "x-opencode-session-id": "locked-sess", "x-opencode-request-kind": "primary" },
     } as any)
     const parts = await readAllParts(res.stream)
     const finish = parts.find((p) => p.type === "finish")
@@ -1037,7 +1078,7 @@ describe("History sanitizer & single-provider sessions", () => {
         resumeLost,
       })
       const lm = bridge.createLanguageModel("gemini-4-neon")
-      const res = await lm.doStream({ prompt, headers: { "x-opencode-session-id": "resume-sess" } } as any)
+      const res = await lm.doStream({ prompt, headers: { "x-opencode-session-id": "resume-sess", "x-opencode-request-kind": "primary" } } as any)
       const parts = await readAllParts(res.stream)
       await bridge.disposeAll()
       return { capturedPrompt, parts }
@@ -1176,7 +1217,7 @@ describe("History sanitizer & single-provider sessions", () => {
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const res = await lm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hello warmed ACP" }] }],
-      headers: { "x-opencode-session-id": "ses-warm-1" },
+      headers: { "x-opencode-session-id": "ses-warm-1", "x-opencode-request-kind": "primary" },
     } as any)
     const parts = await readAllParts(res.stream)
     expect(parts.some((p) => p.type === "error")).toBe(false)
@@ -1233,7 +1274,7 @@ describe("History sanitizer & single-provider sessions", () => {
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const res = await lm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "first message in new tab" }] }],
-      headers: { "x-opencode-session-id": "ses-claim-1" },
+      headers: { "x-opencode-session-id": "ses-claim-1", "x-opencode-request-kind": "primary" },
     } as any)
     const parts = await readAllParts(res.stream)
     expect(parts.some((p) => p.type === "error")).toBe(false)
@@ -1391,7 +1432,7 @@ describe("History sanitizer & single-provider sessions", () => {
     const lmClaude = bridge.createLanguageModel("claude-opus-5-5")
     const res1 = await lmClaude.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hello claude" }] }],
-      headers: { "x-opencode-session-id": "ses-quota-1" },
+      headers: { "x-opencode-session-id": "ses-quota-1", "x-opencode-request-kind": "primary" },
     } as any)
     const parts1 = await readAllParts(res1.stream)
     expect(parts1.some((p) => p.type === "error")).toBe(false)
@@ -1413,7 +1454,7 @@ describe("History sanitizer & single-provider sessions", () => {
     const lmSonnet = bridge.createLanguageModel("claude-sonnet-5-5")
     const resBlocked = await lmSonnet.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hello sonnet" }] }],
-      headers: { "x-opencode-session-id": "ses-quota-1" },
+      headers: { "x-opencode-session-id": "ses-quota-1", "x-opencode-request-kind": "primary" },
     } as any)
     const blockedParts = await readAllParts(resBlocked.stream)
     expect(blockedParts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("circuit_open")
@@ -1431,7 +1472,7 @@ describe("History sanitizer & single-provider sessions", () => {
         { role: "user", content: [{ type: "text", text: "hello sonnet" }] },
         { role: "user", content: [{ type: "text", text: "hello gemini" }] },
       ],
-      headers: { "x-opencode-session-id": "ses-quota-1" },
+      headers: { "x-opencode-session-id": "ses-quota-1", "x-opencode-request-kind": "primary" },
     } as any)
     const okParts = await readAllParts(resOk.stream)
     expect(okParts.some((p) => p.type === "error")).toBe(false)
@@ -1485,7 +1526,7 @@ describe("History sanitizer & single-provider sessions", () => {
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const res = await lm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-      headers: { "x-opencode-session-id": "ses-fatal-1" },
+      headers: { "x-opencode-session-id": "ses-fatal-1", "x-opencode-request-kind": "primary" },
     } as any)
     const parts = await readAllParts(res.stream)
     expect(parts.some((p) => p.type === "error")).toBe(false)
@@ -1502,7 +1543,7 @@ describe("History sanitizer & single-provider sessions", () => {
     // Global cooldown blocks every pool — the turn never reaches prompt.
     const resBlocked = await bridge.createLanguageModel("claude-opus-5-5").doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hello again" }] }],
-      headers: { "x-opencode-session-id": "ses-fatal-1" },
+      headers: { "x-opencode-session-id": "ses-fatal-1", "x-opencode-request-kind": "primary" },
     } as any)
     const blockedParts = await readAllParts(resBlocked.stream)
     expect(blockedParts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("circuit_open")
@@ -1793,7 +1834,7 @@ describe("Session start races, resume and settling prompts", () => {
       { role: "user", content: [{ type: "text", text: "Back to ACP now" }] },
     ] as any
     const lm = bridge.createLanguageModel("gemini-4-neon")
-    const res = await lm.doStream({ prompt: acpPrompt, headers: { "x-opencode-session-id": SESSION_ID } } as any)
+    const res = await lm.doStream({ prompt: acpPrompt, headers: { "x-opencode-session-id": SESSION_ID, "x-opencode-request-kind": "primary" } } as any)
     const parts = await readAllParts(res.stream)
     expect(parts.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
     expect(captured).toEqual([{ type: "text", text: "Back to ACP now" }])
@@ -1803,7 +1844,7 @@ describe("Session start races, resume and settling prompts", () => {
     expect((bridge as any).getOrCreateSession(SESSION_ID).pendingResumeLost).toBeFalsy()
 
     // The second turn on the same session gets no notice.
-    const res2 = await lm.doStream({ prompt: acpPrompt, headers: { "x-opencode-session-id": SESSION_ID } } as any)
+    const res2 = await lm.doStream({ prompt: acpPrompt, headers: { "x-opencode-session-id": SESSION_ID, "x-opencode-request-kind": "primary" } } as any)
     const parts2 = await readAllParts(res2.stream)
     expect(parts2.some((p) => p.type === "text-delta")).toBe(false)
     await bridge.disposeAll()
@@ -1897,7 +1938,7 @@ describe("Session start races, resume and settling prompts", () => {
     const sid = "ses-settle-order"
     const r1 = await lm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "one" }] }],
-      headers: { "x-opencode-session-id": sid },
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
     } as any)
     await waitFor(() => order.length === 1)
     // Turn 2 starts while turn 1's prompt is still unsettled server-side.
@@ -1906,7 +1947,7 @@ describe("Session start races, resume and settling prompts", () => {
         { role: "user", content: [{ type: "text", text: "one" }] },
         { role: "user", content: [{ type: "text", text: "two" }] },
       ],
-      headers: { "x-opencode-session-id": sid },
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
     } as any)
     await new Promise((r) => setTimeout(r, 100))
     expect(order).toEqual(["p1-sent"])
@@ -1969,13 +2010,13 @@ describe("Session start races, resume and settling prompts", () => {
     const sid = "ses-settle-hang"
     const r1 = await lm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "one" }] }],
-      headers: { "x-opencode-session-id": sid },
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
     } as any)
     void readAllParts(r1.stream).catch(() => {})
     const t0 = Date.now()
     const r2 = await lm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "two" }] }],
-      headers: { "x-opencode-session-id": sid },
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
     } as any)
     const parts2 = await readAllParts(r2.stream)
     // Bounded wait (not forever): the wedged proc is torn down and replaced.
@@ -1994,7 +2035,7 @@ describe("Session start races, resume and settling prompts", () => {
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const res = await lm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-      headers: { "x-opencode-session-id": "ses-local-marker" },
+      headers: { "x-opencode-session-id": "ses-local-marker", "x-opencode-request-kind": "primary" },
     } as any)
     const parts = await readAllParts(res.stream)
     expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("circuit_open")
@@ -2297,7 +2338,7 @@ describe("Attachment decoding, cooldown rechecks and warm restarts", () => {
     const lmGemini = bridge.createLanguageModel("gemini-4-neon")
     const p2 = lmGemini.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "follow-up gemini" }] }],
-      headers: { "x-opencode-session-id": sid },
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
     } as any)
     await new Promise((r) => setTimeout(r, 50))
     // Still waiting on the barrier: no prompt yet.
@@ -2314,7 +2355,7 @@ describe("Attachment decoding, cooldown rechecks and warm restarts", () => {
     const lmClaude = bridge.createLanguageModel("claude-opus-5-5")
     const r3 = await lmClaude.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hello claude" }] }],
-      headers: { "x-opencode-session-id": sid },
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
     } as any)
     const parts3 = await readAllParts(r3.stream)
     expect(parts3.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
@@ -2364,7 +2405,7 @@ describe("Attachment decoding, cooldown rechecks and warm restarts", () => {
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const res = await lm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-      headers: { "x-opencode-session-id": "ses-reval-1" },
+      headers: { "x-opencode-session-id": "ses-reval-1", "x-opencode-request-kind": "primary" },
     } as any)
     const parts = await readAllParts(res.stream)
     expect(parts.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
@@ -2444,7 +2485,7 @@ describe("Attachment decoding, cooldown rechecks and warm restarts", () => {
       },
       { role: "user", content: [{ type: "text", text: "Back to ACP now" }] },
     ] as any
-    const res = await lm.doStream({ prompt: acpPrompt, headers: { "x-opencode-session-id": SESSION_ID } } as any)
+    const res = await lm.doStream({ prompt: acpPrompt, headers: { "x-opencode-session-id": SESSION_ID, "x-opencode-request-kind": "primary" } } as any)
     const parts = await readAllParts(res.stream)
     expect(parts.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
     expect(captured).toEqual([{ type: "text", text: "Back to ACP now" }])
@@ -2503,7 +2544,7 @@ describe("Token/context window usage reporting", () => {
       const lm = bridge.createLanguageModel("gemini-4-neon")
       const res = await lm.doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-        headers: { "x-opencode-session-id": `ses-usage-a-${used}` },
+        headers: { "x-opencode-session-id": `ses-usage-a-${used}`, "x-opencode-request-kind": "primary" },
       } as any)
       const parts = await readAllParts(res.stream)
       const finish = parts.find((p) => p.type === "finish")
@@ -2536,7 +2577,7 @@ describe("Token/context window usage reporting", () => {
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const res = await lm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-      headers: { "x-opencode-session-id": "ses-usage-a-snake" },
+      headers: { "x-opencode-session-id": "ses-usage-a-snake", "x-opencode-request-kind": "primary" },
     } as any)
     const parts = await readAllParts(res.stream)
     const finish = parts.find((p) => p.type === "finish")
@@ -2565,7 +2606,7 @@ describe("Token/context window usage reporting", () => {
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const res = await lm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-      headers: { "x-opencode-session-id": "ses-usage-cap" },
+      headers: { "x-opencode-session-id": "ses-usage-cap", "x-opencode-request-kind": "primary" },
     } as any)
     const finish = (await readAllParts(res.stream)).find((p) => p.type === "finish")
     const u = finish.usage
@@ -2593,7 +2634,7 @@ describe("Token/context window usage reporting", () => {
       const lm = bridge.createLanguageModel("gemini-4-neon")
       const res = await lm.doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-        headers: { "x-opencode-session-id": "ses-usage-ctx" },
+        headers: { "x-opencode-session-id": "ses-usage-ctx", "x-opencode-request-kind": "primary" },
       } as any)
       const finish = (await readAllParts(res.stream)).find((p) => p.type === "finish")
       const input = finish.usage.inputTokens
@@ -2608,7 +2649,7 @@ describe("Token/context window usage reporting", () => {
       const lm = bridge.createLanguageModel("gemini-4-neon")
       const res = await lm.doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-        headers: { "x-opencode-session-id": "ses-usage-ctx-none" },
+        headers: { "x-opencode-session-id": "ses-usage-ctx-none", "x-opencode-request-kind": "primary" },
       } as any)
       const finish = (await readAllParts(res.stream)).find((p) => p.type === "finish")
       expect(finish.usage.inputTokens.total).toBeUndefined()
@@ -2627,7 +2668,7 @@ describe("Token/context window usage reporting", () => {
       const lm = bridge.createLanguageModel("gemini-4-neon")
       const res = await lm.doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-        headers: { "x-opencode-session-id": "ses-usage-b-fallback" },
+        headers: { "x-opencode-session-id": "ses-usage-b-fallback", "x-opencode-request-kind": "primary" },
       } as any)
       const parts = await readAllParts(res.stream)
       const finish = parts.find((p) => p.type === "finish")
@@ -2643,7 +2684,7 @@ describe("Token/context window usage reporting", () => {
       const lm = bridge.createLanguageModel("gemini-4-neon")
       const res = await lm.doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-        headers: { "x-opencode-session-id": "ses-usage-b-zero" },
+        headers: { "x-opencode-session-id": "ses-usage-b-zero", "x-opencode-request-kind": "primary" },
       } as any)
       const parts = await readAllParts(res.stream)
       const finish = parts.find((p) => p.type === "finish")
@@ -2666,14 +2707,14 @@ describe("Token/context window usage reporting", () => {
     const sid = "ses-usage-c"
     const res1 = await lm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "turn one" }] }],
-      headers: { "x-opencode-session-id": sid },
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
     } as any)
     const parts1 = await readAllParts(res1.stream)
     expect(parts1.find((p) => p.type === "finish")?.usage.inputTokens.total).toBe(9999)
 
     const res2 = await lm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "turn two" }] }],
-      headers: { "x-opencode-session-id": sid },
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
     } as any)
     const parts2 = await readAllParts(res2.stream)
     expect(parts2.find((p) => p.type === "finish")?.usage.inputTokens.total).toBeUndefined()
@@ -2688,7 +2729,7 @@ describe("Token/context window usage reporting", () => {
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const res = await lm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-      headers: { "x-opencode-session-id": "ses-usage-d" },
+      headers: { "x-opencode-session-id": "ses-usage-d", "x-opencode-request-kind": "primary" },
     } as any)
     const parts = await readAllParts(res.stream)
     const finish = parts.find((p) => p.type === "finish")
@@ -2826,7 +2867,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     const SESSION = "ses-question"
     bridge.updateContextSnapshot(SESSION, { agent: "build", hasQuestionTool: withQuestionTool })
     const lm = bridge.createLanguageModel("gemini-4-neon")
-    const headers = { "x-opencode-session-id": SESSION }
+    const headers = { "x-opencode-session-id": SESSION, "x-opencode-request-kind": "primary" }
     const user = { role: "user", content: [{ type: "text", text: "Ask me" }] }
     return { bridge, lm, headers, user, responses, promptDone }
   }

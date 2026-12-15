@@ -17,7 +17,7 @@ const EVENT_TTL_MS = 10_000
 
 export class CompactionRequests {
   private readonly seen = new Map<string, { readonly reason: CompactionReason; readonly at: number }>()
-  private readonly waiters = new Map<string, Set<(reason: CompactionReason) => void>>()
+  private readonly waiters = new Map<string, Set<(reason?: CompactionReason) => void>>()
 
   constructor(private readonly now: () => number = Date.now) {}
 
@@ -29,11 +29,18 @@ export class CompactionRequests {
     for (const [id, entry] of this.seen) if (now - entry.at > EVENT_TTL_MS) this.seen.delete(id)
     const waiting = this.waiters.get(sessionID)
     if (waiting && waiting.size > 0) {
-      this.waiters.delete(sessionID)
-      for (const resolve of waiting) resolve(reason)
+      // The hook carries no operation ID. Never guess which concurrent
+      // request was manual, and never authorize two prompts with one event.
+      const single = waiting.size === 1
+      for (const resolve of waiting) resolve(single ? reason : undefined)
       return
     }
-    this.seen.set(sessionID, { reason, at: this.now() })
+    this.seen.set(sessionID, { reason, at: now })
+  }
+
+  end(sessionID: string): void {
+    this.seen.delete(sessionID)
+    for (const resolve of this.waiters.get(sessionID) ?? []) resolve()
   }
 
   /**
@@ -50,13 +57,12 @@ export class CompactionRequests {
       this.waiters.set(sessionID, waiting)
       const done = (reason: CompactionReason | undefined) => {
         clearTimeout(timer)
-        waiting.delete(settle)
+        waiting.delete(done)
         if (waiting.size === 0 && this.waiters.get(sessionID) === waiting) this.waiters.delete(sessionID)
         resolve(reason)
       }
-      const settle = (reason: CompactionReason) => done(reason)
       const timer = setTimeout(() => done(undefined), waitMs)
-      waiting.add(settle)
+      waiting.add(done)
     })
   }
 }

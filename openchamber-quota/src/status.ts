@@ -117,7 +117,7 @@ function render(): void {
   const now = Date.now()
   const accounts = toAccountViews(data, target)
   if (accounts.length === 0) {
-    note("No Antigravity accounts. Add one with: agy-accounts add <name>")
+    note("No Antigravity accounts. Add one with: oc-agy-acp add <name>")
     return
   }
   // With only your normal login, the section looks as it did before accounts.

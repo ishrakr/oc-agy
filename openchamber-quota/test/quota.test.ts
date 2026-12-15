@@ -1,9 +1,20 @@
-import { describe, expect, test } from "bun:test"
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { describe, expect, spyOn, test } from "bun:test"
+import childProcess from "node:child_process"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { quotaProviderSchemasV1 } from "@openchamber/sdk/schemas"
 import { readAllQuotas, runAgyQuota, toUsageData, type AgyQuotaOutput } from "../src/quota.ts"
+
+// Invoke the fixture with Node, preserving the exact child arguments and
+// environment on Windows as well as Unix. No shell or executable bit needed.
+function useFakeAgy() {
+  const execFile = childProcess.execFile
+  return spyOn(childProcess, "execFile").mockImplementation(((...params: Parameters<typeof execFile>) => {
+    if (params[0] === Bun.which("node")) params[1] = ["fake.cjs", ...(params[1] ?? [])]
+    return execFile(...params)
+  }) as typeof execFile)
+}
 
 // Recorded from `agy -p "/quota" --output-format json` (agy 1.5.14).
 const recorded: AgyQuotaOutput = {
@@ -61,21 +72,25 @@ describe("agy /quota to OpenChamber usage", () => {
   })
 
   test("runs agy and reports a missing binary or bad output", async () => {
-    const dir = mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "agy-quota-"))
+    const dir = mkdtempSync(path.join(os.tmpdir(), "agy quota "))
+    const mock = useFakeAgy()
     try {
-      const fake = path.join(dir, "agy")
-      writeFileSync(fake, `#!/bin/sh\n[ "$1 $2" = "-p /quota" ] || exit 9\ncat <<'EOF'\n${JSON.stringify(recorded)}\nEOF\n`)
-      chmodSync(fake, 0o755)
-      expect((await runAgyQuota(fake, dir)).ok).toBe(true)
-
-      writeFileSync(fake, "#!/bin/sh\necho 'boom' >&2\nexit 1\n")
-      const bad = await runAgyQuota(fake, dir)
+      const fake = Bun.which("node")!
+      const run = () => runAgyQuota(fake, dir)
+      const script = path.join(dir, "fake.cjs")
+      writeFileSync(script, `console.log(${JSON.stringify(JSON.stringify(recorded))}); process.exit(0)`)
+      expect((await run()).ok).toBe(true)
+      writeFileSync(script, `console.log('{"command":{"data":{"groups":[null]}}}'); process.exit(0)`)
+      expect((await run()).ok).toBe(false)
+      writeFileSync(script, `console.error('boom'); process.exit(1)`)
+      const bad = await run()
       expect(bad).toMatchObject({ ok: false, configured: true })
       expect(bad.error).toContain("boom")
 
       const missing = await runAgyQuota(path.join(dir, "nope"), dir)
       expect(missing.error).toContain("agy was not found")
     } finally {
+      mock.mockRestore()
       rmSync(dir, { recursive: true, force: true })
     }
   })
@@ -84,9 +99,10 @@ describe("agy /quota to OpenChamber usage", () => {
 describe("every account", () => {
   test("reads each signed-in account from its own folder and skips signed-out ones", async () => {
     const dir = mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "agy-quota-accounts-"))
+    const mock = useFakeAgy()
     try {
       const state = path.join(dir, "state")
-      const env = { ...process.env, ANTIGRAVITY_ACP_STATE_DIR: state }
+      const env = { ...process.env, ANTIGRAVITY_ACP_STATE_DIR: state, GEMINI_HOME: "ambient" }
       const { writeAccounts, prepareAccountHome, accountHome, readAccounts } = await import("../../src/accounts.ts")
       writeAccounts(
         [
@@ -99,20 +115,23 @@ describe("every account", () => {
       prepareAccountHome("spare", env)
       writeFileSync(path.join(accountHome("work", env), "antigravity-acp", "antigravity-oauth-token"), "x")
       const log = path.join(dir, "calls.log")
-      const fake = path.join(dir, "agy")
+      const fake = Bun.which("node")!
       // Logs each run's account flags and environment, and answers the recorded quota.
       writeFileSync(
-        fake,
-        `#!/bin/sh\necho "$* | home=\${GEMINI_HOME:-none} file=\${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-none}" >> ${log}\ncat <<'EOF'\n${JSON.stringify(recorded)}\nEOF\n`,
+        path.join(dir, "fake.cjs"),
+        `const env = process.env
+         const args = process.argv.slice(2).join(' ')
+         require('node:fs').appendFileSync('calls.log', args + ' | home=' + (env.GEMINI_HOME || 'none') + ' file=' + (env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE || 'none') + '\\n')
+         console.log(${JSON.stringify(JSON.stringify(recorded))})
+         process.exit(0)`,
       )
-      chmodSync(fake, 0o755)
       const result = await readAllQuotas(fake, dir, env)
       expect(result.accounts.map((a) => [a.id, a.name, a.data.ok])).toEqual([
         ["main", "Main", true],
         ["work", "Work", true],
         ["spare", "Spare", false],
       ])
-      expect(result.accounts[2].data.error).toContain('agy-accounts login "Spare"')
+      expect(result.accounts[2].data.error).toContain('oc-agy-acp login "Spare"')
       const calls = (await Bun.file(log).text()).trim().split("\n").sort()
       expect(calls).toHaveLength(2)
       const workHome = accountHome("work", env)
@@ -126,6 +145,7 @@ describe("every account", () => {
       const without = await readAllQuotas(fake, dir, env)
       expect(without.accounts.map((a) => a.id)).toEqual(["work", "spare"])
     } finally {
+      mock.mockRestore()
       rmSync(dir, { recursive: true, force: true })
     }
   })

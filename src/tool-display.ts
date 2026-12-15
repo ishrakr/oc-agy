@@ -103,7 +103,9 @@ function locationPath(update: AcpSessionUpdate): string | undefined {
 
 function shapeOf(update: AcpSessionUpdate): Shape | undefined {
   const name = String(update.name ?? "")
-  return SHAPE_BY_NAME[name] ?? (name ? undefined : SHAPE_BY_KIND[String(update.kind ?? "")])
+  const shapes = name ? SHAPE_BY_NAME : SHAPE_BY_KIND
+  const key = name || String(update.kind ?? "")
+  return Object.hasOwn(shapes, key) ? shapes[key] : undefined
 }
 
 function withoutUndefined(input: Record<string, unknown>): Record<string, unknown> {
@@ -221,8 +223,12 @@ function formatCommandOutput(output: string, exitCode: number | undefined): stri
 }
 
 function toDisplayPath(path: string, cwd: string | undefined): string {
-  if (cwd && path.startsWith(`${cwd.replace(/\/+$/, "")}/`)) return path.slice(cwd.replace(/\/+$/, "").length + 1)
-  return path
+  if (!cwd) return path
+  const windows = /^(?:[a-z]:[\\/]|\\\\)/i.test(cwd)
+  const file = windows ? path.replaceAll("\\", "/") : path
+  const root = (windows ? cwd.replaceAll("\\", "/") : cwd).replace(/\/+$/, "") + "/"
+  const inside = windows ? file.toLowerCase().startsWith(root.toLowerCase()) : file.startsWith(root)
+  return inside ? file.slice(root.length) : path
 }
 
 /**
@@ -268,7 +274,7 @@ type Op = readonly [" " | "-" | "+", string]
 
 function splitLines(text: string): string[] {
   if (text === "") return []
-  const lines = text.split("\n")
+  const lines = text.split(/\r?\n/)
   if (lines[lines.length - 1] === "") lines.pop()
   return lines
 }
@@ -333,6 +339,9 @@ export function unifiedDiff(path: string, oldText: string, newText: string): str
   })
   const hunks: string[] = []
   let k = 0
+  let cursor = 0
+  let oldLine = 1
+  let newLine = 1
   while (k < changed.length) {
     let first = changed[k]
     let last = first
@@ -340,11 +349,9 @@ export function unifiedDiff(path: string, oldText: string, newText: string): str
     k++
     const from = Math.max(0, first - DIFF_CONTEXT)
     const to = Math.min(ops.length, last + DIFF_CONTEXT + 1)
-    let oldLine = 1
-    let newLine = 1
-    for (let idx = 0; idx < from; idx++) {
-      if (ops[idx][0] !== "+") oldLine++
-      if (ops[idx][0] !== "-") newLine++
+    for (; cursor < from; cursor++) {
+      if (ops[cursor][0] !== "+") oldLine++
+      if (ops[cursor][0] !== "-") newLine++
     }
     let oldCount = 0
     let newCount = 0

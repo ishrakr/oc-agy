@@ -9,10 +9,10 @@ Like T3 Code, the plugin can run several Google accounts side by side.
 ## Add an account
 
 ```bash
-agy-accounts add "Work"
+oc-agy-acp add "Work"
 ```
 
-(Not installed? Use `npx --package=github:ishrakr/opencode-antigravity-acp agy-accounts add "Work"`, or `node bin/agy-accounts.js add "Work"` from a clone. See [Installation](./installation.md#the-agy-accounts-command).)
+(Not installed? Use `npx --package=github:ishrakr/opencode-antigravity-acp oc-agy-acp add "Work"`, or `node bin/oc-agy-acp.js add "Work"` from a clone. See [Installation](./installation.md#the-oc-agy-acp-command).)
 
 1. `agy` prints a Google sign-in link. Open it on any device.
 2. Sign in with the Google account you want for "Work".
@@ -28,14 +28,14 @@ Run the command in a terminal you can type into: the sign-in waits for you to pa
 
 | Command | What it does |
 | :--- | :--- |
-| `agy-accounts list` | Every account, its OpenCode provider ID and whether it is signed in |
-| `agy-accounts add <name>` | Add an account and sign it in |
-| `agy-accounts login <name>` | Sign it in again, or into a different Google account |
-| `agy-accounts logout <name>` | Delete its saved Google login |
-| `agy-accounts rename <name> <new>` | Change the name OpenCode shows (the provider ID stays) |
-| `agy-accounts remove <name> [--yes]` | Remove it and delete its folder, including `agy`'s conversations for it |
-| `agy-accounts main off` / `on` | Stop or start offering your normal `agy` login as **Antigravity (ACP)** |
-| `agy-accounts help` | Usage |
+| `oc-agy-acp list` | Every account, its OpenCode provider ID and whether it is signed in |
+| `oc-agy-acp add <name>` | Add an account and sign it in |
+| `oc-agy-acp login <name>` | Sign the same Google account in again. Use `add` for a different identity. |
+| `oc-agy-acp logout <name>` | Delete its saved Google login |
+| `oc-agy-acp rename <name> <new>` | Change the name OpenCode shows (the provider ID stays) |
+| `oc-agy-acp remove <name> [--yes]` | Remove it and delete its folder, including `agy`'s conversations for it |
+| `oc-agy-acp main off` / `on` | Stop or start offering your normal `agy` login as **Antigravity (ACP)** |
+| `oc-agy-acp help` | Usage |
 
 Names are case-insensitive, at most 40 characters, and can't be `main`. Quote names with spaces. Restart OpenCode after adding, renaming or removing an account, or after `main on`/`off`.
 
@@ -51,14 +51,14 @@ Personal  antigravity-acp-personal   not signed in
 
 Your main account is whatever `agy` itself is signed in to. You have two options:
 
-- **As the main provider:** run `agy` (or `agy acp --login`) and sign in, then make sure it is on with `agy-accounts main on`. It shows as **Antigravity (ACP)**.
-- **As a named account:** `agy-accounts add "Personal"` and sign in with it. Use this if you'd rather keep every account in the same, separate setup.
+- **As the main provider:** run `agy` (or `agy acp --login`) and sign in, then make sure it is on with `oc-agy-acp main on`. It shows as **Antigravity (ACP)**.
+- **As a named account:** `oc-agy-acp add "Personal"` and sign in with it. Use this if you'd rather keep every account in the same, separate setup.
 
 `main off` is useful when you only want the named accounts: OpenCode then never starts `agy` for the main login, and the quota section skips it. Sessions that used it stay readable but can't continue.
 
 ## One account per session
 
-After an account has replied in a session, that session stays on it. Models of another account, or of any other OpenCode provider, decline to continue it and ask you to start a new session. Switching between models **of the same account** keeps the conversation.
+The first interactive request binds the session to the selected Antigravity provider. Switching between models **of the same account** keeps the conversation. Other Antigravity accounts decline to continue it, even after a reset or compaction. Removing and re-adding a name creates a new provider ID so the new login cannot inherit the old provider's sessions. The plugin cannot tell which Google identity you choose in `agy`'s sign-in window; use a separate provider for each identity.
 
 This is deliberate: moving a conversation between accounts would amount to switching accounts automatically, which Google's FAQ has warned against. See [Google's terms](./how-it-works.md#googles-terms).
 
@@ -86,7 +86,7 @@ Linking happens on macOS and Linux; on Windows each account starts empty.
 └── attachments-<id>/          # PDF copies for each extra account
 ```
 
-`$XDG_STATE_HOME` replaces `~/.local/state` when set. `ANTIGRAVITY_ACP_STATE_DIR` moves the accounts folder and `accounts.json` elsewhere.
+`$XDG_STATE_HOME` replaces `~/.local/state` when set. `ANTIGRAVITY_ACP_STATE_DIR` selects the whole state directory, including new PDF copies. Use an absolute path shared by the CLI, OpenCode and the quota extension. On Windows, `~` means `%USERPROFILE%` and access follows the folder's Windows ACLs.
 
 ### How the separate login works
 
@@ -100,4 +100,4 @@ So the login is kept in a file (mode `0600`) in that folder, rather than in the 
 
 ## Signed-out accounts
 
-An account that isn't signed in is left out of the model picker. If a session tries to use one (for example after `logout`), the reply tells you the exact command: `agy-accounts login "<name>"`. The quota section in OpenChamber shows the same command.
+An extra account that isn't signed in at startup is left out of the model picker, even with a cached model list. Run `oc-agy-acp login "<name>"` and reload the plugin. The quota section in OpenChamber shows the same command.

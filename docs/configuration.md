@@ -33,10 +33,10 @@ Set in the plugin's entry in `opencode.json(c)`:
 | `ANTIGRAVITY_ACP_API_KEY` | Same as `apiKey`; prefer this to keep keys out of config files |
 | `ANTIGRAVITY_ACP_GCP_PROJECT` | Same as `gcpProject` |
 | `ANTIGRAVITY_ACP_GCP_LOCATION` | Same as `gcpLocation` |
-| `ANTIGRAVITY_ACP_STATE_DIR` | Folder for `accounts.json` and the account folders |
+| `ANTIGRAVITY_ACP_STATE_DIR` | State directory for `accounts.json`, account folders, and PDF copies |
 | `XDG_STATE_HOME` | Base of the state folder (default `~/.local/state`) |
 
-None of these are passed on to `agy`; see [what is removed](./sign-in.md#what-happens-to-other-credentials).
+The plugin removes the `ANTIGRAVITY_ACP_*` variables before launching `agy`; see [what is removed](./sign-in.md#what-happens-to-other-credentials).
 
 ## Providers
 
@@ -51,7 +51,7 @@ Use these IDs in OpenCode settings that take a `provider/model`, such as `antigr
 
 | Where | Command |
 | :--- | :--- |
-| Terminal | `agy-accounts list`, `add`, `login`, `logout`, `rename`, `remove`, `main on/off` ([details](./accounts.md#commands)) |
+| Terminal | `oc-agy-acp list`, `add`, `login`, `logout`, `rename`, `remove`, `main on/off` ([details](./accounts.md#commands)) |
 | Chat | `/agy-reset`, `/agy-reload`, `/compact` ([details](./usage.md#slash-commands)) |
 
 ## Files
@@ -63,7 +63,7 @@ Use these IDs in OpenCode settings that take a `provider/model`, such as `antigr
 | `~/.local/state/opencode-antigravity-acp/accounts/<id>/` | One extra account's private `agy` folder, including its login |
 | `~/.local/state/opencode-antigravity-acp/attachments*/<session>/` | PDF copies for a session |
 
-OpenCode's plugin storage holds, per account: each session's Antigravity session ID, the turns already delivered (for rewind detection), cooldowns and the cached model list.
+OpenCode's plugin storage holds the account binding for each session. Per account it stores Antigravity session IDs, hashes of delivered turns for rewind detection, cooldowns and the cached model list.
 
 ## Fixed values
 
@@ -71,7 +71,7 @@ OpenCode's plugin storage holds, per account: each session's Antigravity session
 | :--- | :--- |
 | Model list cache | 6 hours |
 | Cooldown after a quota error | 60 seconds, per model group and account |
-| Idle pre-started `agy` processes | at most 2 |
+| Idle pre-started sessions | at most 2 per account bridge |
 | Text file attachment | 1 MiB each |
 | Attachments per message | 50 MiB |
 | Time allowed for Antigravity's `/compact` | 5 minutes |

@@ -4,8 +4,8 @@ The plugin uses exactly one sign-in method for your main **Antigravity (ACP)** p
 
 | `authMethod` | Label in the ACP pill | What it uses | Needs |
 | :--- | :--- | :--- | :--- |
-| `oauth-personal` *(default)* | Google account | Your personal Google account, signed in with `agy` | an `agy` login |
-| `oauth-business` | Gemini Enterprise | Your Gemini Enterprise account, signed in with `agy` | an `agy` login; optional `gcpProject`, `gcpLocation` |
+| `oauth-personal` *(default)* | Google account | Google's unified sign-in, including Gemini Enterprise on current releases | an `agy` login |
+| `oauth-business` | Gemini Enterprise | Older versions of `agy` offering a separate Enterprise method | an `agy` login; optional `gcpProject`, `gcpLocation` |
 | `gemini-api-key` | Gemini API key | A Gemini API key | `apiKey` |
 | `agent-platform` | Agent Platform | Agent Platform (Vertex AI) | `apiKey`, or `gcpProject` + `gcpLocation` with Application Default Credentials |
 
@@ -49,11 +49,11 @@ Nothing to configure. Sign in once with `agy` (or `agy acp --login` over SSH).
 
 ### Gemini Enterprise
 
+Current [Google ACP documentation](https://antigravity.google/docs/ide/extensions/acp/#authentication) uses `oauth-personal` for both personal and Enterprise sign-in. Sign in with `agy` and select the Enterprise account. Only use the following option with a CLI that advertises a separate `oauth-business` method:
+
 ```jsonc
 "options": { "authMethod": "oauth-business", "gcpProject": "my-project", "gcpLocation": "global" }
 ```
-
-Sign in with `agy` using your Enterprise account.
 
 ### Gemini API key
 
@@ -81,7 +81,7 @@ gcloud auth application-default login
 
 Before starting `agy`, the plugin removes these variables from its environment, so `agy` can't sign in as someone else by accident:
 
-`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS` (kept for Agent Platform with ADC), `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `GOOGLE_CLOUD_QUOTA_PROJECT`, `GOOGLE_GENAI_USE_VERTEXAI`, `GCLOUD_PROJECT`, `CLOUDSDK_CORE_PROJECT`, every `ANTIGRAVITY_ACP_*` variable, and OpenChamber's `OPENCHAMBER_SERVICE_*` token.
+`GEMINI_HOME`, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS` (kept for Agent Platform with ADC), `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `GOOGLE_CLOUD_QUOTA_PROJECT`, `GOOGLE_GENAI_USE_VERTEXAI`, `GCLOUD_PROJECT`, `CLOUDSDK_CORE_PROJECT`, every `ANTIGRAVITY_ACP_*` variable, and OpenChamber's `OPENCHAMBER_SERVICE_*` settings. Extra accounts then receive their own home and file-storage settings.
 
 The key and project you configured are passed to `agy` through its environment only, never on its command line.
 

@@ -15,15 +15,15 @@ It never reads Antigravity's stored credentials, never calls Google's HTTP endpo
 
 - **OpenCode's agent stays out.** OpenCode's system prompt, agents, skills and tools never reach `agy`. The plugin clears the system prompt and removes every tool except OpenCode's `question` tool, which is only used to show `agy`'s questions. No MCP servers are attached to `agy`'s sessions.
 - **`agy` uses its own setup:** its tools, rules (`AGENTS.md`, `GEMINI.md`), skills, MCP servers and settings, as in the terminal.
-- **Only your message is sent.** Each turn sends your latest message and its attachments. Antigravity keeps the conversation and resumes it with `session/resume`; earlier turns are never sent again.
+- **Only your message is sent.** Each normal turn sends your latest message and its attachments. Antigravity keeps the conversation. When `agy` advertises `session/resume`, the plugin can reconnect to it without replaying earlier turns.
 - **Rewinds start over.** After a revert, undo or edit in OpenCode, the next turn starts a new Antigravity session and gives it the conversation you kept, once.
-- **One provider per session.** A session with replies from another model or another account stays with it.
+- **One Antigravity provider per session.** The first interactive request binds the session to that account. The plugin refuses other providers' conversations. Other OpenCode providers decide independently what history they accept.
 - **OpenCode doesn't add work.** OpenCode's compaction, title and other background requests are not sent to `agy`. When you ask for a compaction (`/compact`), the plugin runs `agy`'s own `/compact` instead of OpenCode's summary request; an automatic compaction leaves `agy` alone. The only work the plugin starts on its own is reading each signed-in account's model list (at startup when the saved list is older than six hours, and on `/agy-reload`), through `agy`'s own `session/new`.
 
 ## Process lifecycle
 
 - `agy acp` starts only for sessions on an Antigravity model, when you select the model or send the first message.
-- At most two idle pre-started processes are kept; older ones are stopped (their sessions still resume later).
+- Each account bridge keeps at most two idle pre-started sessions. Older processes are stopped and their session IDs kept for resumption.
 - Stop, `Esc`, a failed turn, session deletion and plugin unload stop or cancel the process cleanly, including its child processes.
 - Unloading the plugin in the middle of a turn ends the turn without a retryable error, so OpenCode doesn't loop.
 
@@ -42,7 +42,7 @@ Google's [Antigravity Terms](https://antigravity.google/terms) (section 6) permi
 
 The same section forbids, and the plugin does not do:
 
-- **Using Antigravity credentials outside its runtime.** The plugin never reads, copies or sends a login; only `agy` touches its own token files.
+- **Using Antigravity credentials outside its runtime.** Only `agy` reads the contents of its login files. The accounts CLI checks for their presence and deletes them on logout or account removal.
 - **Modifying or bypassing the runtime, or using it as a raw model proxy for another agent loop.** OpenCode's system prompt, agents and tools never reach `agy`, OpenCode's background requests (titles, automatic compaction, generate) are not sent to it, and `agy` runs its own tools. `/compact` runs `agy`'s own compaction rather than OpenCode's summary prompt.
 - **Sharing, pooling or reselling entitlements across users.** It is for your own sessions.
 
@@ -55,7 +55,7 @@ How each part of the plugin uses `agy`:
 | Chat turns | `agy acp` (`session/prompt` with your message) | No |
 | `/compact` | `agy`'s own `/compact` command, in the session's `agy` conversation | No: only when you run it |
 | Model list | `agy acp` `session/new`, read and closed without a prompt | At startup when the saved list is older than six hours |
-| Extra-account sign-in | `agy acp --login` | No: only when you run `agy-accounts` |
+| Extra-account sign-in | `agy acp --login` | No: only when you run `oc-agy-acp` |
 | Quota section (OpenChamber) | headless `agy -p "/quota"`, a local command with no model turn | Every minute while the section is visible |
 
 The flags the plugin passes are `agy acp`'s own (`--stdio`, `--process-per-session`, `--add-dir`, `--gemini_dir`, `--app_data_dir`). For extra accounts it also sets `GEMINI_HOME` and `agy`'s `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, which make `agy` keep that account's login in a file in its own folder instead of the OS keyring. Both are `agy`'s own settings and change where `agy` stores data, not how it runs; the file-storage setting is in `agy`'s release notes but not yet on the public docs pages.

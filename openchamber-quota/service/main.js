@@ -2,9 +2,8 @@
 import http from "node:http";
 
 // src/quota.ts
-import { execFile } from "node:child_process";
+import childProcess from "node:child_process";
 import { mkdirSync } from "node:fs";
-import os3 from "node:os";
 import path3 from "node:path";
 
 // ../src/acp-client.ts
@@ -21,6 +20,9 @@ import path from "node:path";
 var MAIN_PROVIDER_ID = "antigravity-acp";
 var MAIN_ACCOUNT_ID = "main";
 var ACCOUNT_PROVIDER_PREFIX = `${MAIN_PROVIDER_ID}-`;
+function isExtraAccountId(id) {
+  return typeof id === "string" && /^[a-z0-9][a-z0-9-]{0,31}$/.test(id) && id !== MAIN_ACCOUNT_ID;
+}
 
 // ../src/accounts.ts
 var ACCOUNT_APP_DATA_DIR = "antigravity-acp";
@@ -29,52 +31,59 @@ var NAME_MAX = 40;
 function stateDir(env = process.env) {
   const override = env.ANTIGRAVITY_ACP_STATE_DIR?.trim();
   if (override)
-    return override;
-  const home = env.HOME || os.homedir();
+    return path.resolve(override);
+  const home = process.platform === "win32" && env.USERPROFILE || env.HOME || os.homedir();
   const stateHome = env.XDG_STATE_HOME?.trim() || path.join(home, ".local", "state");
-  return path.join(stateHome, "opencode-antigravity-acp");
+  return path.resolve(stateHome, "opencode-antigravity-acp");
 }
 function registryPath(env = process.env) {
   return path.join(stateDir(env), REGISTRY_FILE);
 }
 function accountHome(accountId, env = process.env) {
-  return path.join(stateDir(env), "accounts", accountId);
-}
-function isValidId(id) {
-  return typeof id === "string" && /^[a-z0-9][a-z0-9-]{0,31}$/.test(id) && id !== MAIN_ACCOUNT_ID;
-}
-function readRegistry(env) {
-  try {
-    return JSON.parse(fs.readFileSync(registryPath(env), "utf8"));
-  } catch {
-    return;
+  if (!isExtraAccountId(accountId))
+    throw new Error("Invalid Antigravity account ID");
+  const root = path.join(stateDir(env), "accounts");
+  const home = path.join(root, accountId);
+  for (const dir of [root, home, path.join(home, ACCOUNT_APP_DATA_DIR)]) {
+    const existing = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (existing && !existing.isDirectory())
+      throw new Error("Invalid Antigravity account folder.");
   }
+  return home;
 }
-function mainAccountEnabled(env = process.env) {
-  return readRegistry(env)?.main?.enabled !== false;
-}
-function readAccounts(env = process.env) {
-  const raw = readRegistry(env);
-  const list = raw?.accounts;
-  if (!Array.isArray(list))
-    return [];
-  const seen = new Set;
+function readRegistry(env = process.env) {
+  const file = registryPath(env);
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    if (error.code !== "ENOENT")
+      throw new Error(`Cannot read account registry: ${file}`);
+    raw = { accounts: [] };
+  }
+  if (!Array.isArray(raw?.accounts) || raw.version !== undefined && raw.version !== 1 || raw.main !== undefined && typeof raw.main?.enabled !== "boolean" || raw.retired !== undefined && (!Array.isArray(raw.retired) || !raw.retired.every(isExtraAccountId))) {
+    throw new Error(`Invalid account registry: ${file}`);
+  }
+  const retired = raw.retired ?? [];
+  const seen = new Set(retired);
   const accounts = [];
-  for (const item of list) {
+  for (const item of raw.accounts) {
     const id = item?.id;
     const name = item?.name;
-    if (!isValidId(id) || seen.has(id) || typeof name !== "string" || !name.trim())
+    if (!isExtraAccountId(id) || seen.has(id) || typeof name !== "string" || !name.trim())
       continue;
     seen.add(id);
-    const createdAt = item?.createdAt;
+    const createdAt = item.createdAt;
     accounts.push({ id, name: name.trim().slice(0, NAME_MAX), createdAt: typeof createdAt === "number" ? createdAt : 0 });
   }
-  return accounts;
+  return { accounts, retired, mainEnabled: raw.main?.enabled !== false };
 }
 function accountAgyArgs(home) {
   return ["--gemini_dir", home, "--app_data_dir", ACCOUNT_APP_DATA_DIR];
 }
 var AMBIENT_CREDENTIAL_ENV_KEYS = [
+  "GEMINI_HOME",
+  "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
   "GOOGLE_APPLICATION_CREDENTIALS",
@@ -129,6 +138,12 @@ function hasSavedLogin(home) {
 }
 
 // ../src/acp-client.ts
+class AgyNotFoundError extends Error {
+  constructor(binary) {
+    super(`Antigravity CLI ("${binary}") was not found. Install Antigravity CLI, sign in with "agy", and ensure "agy" is in PATH (or set AGY_BIN=/path/to/agy).`);
+    this.name = "AgyNotFoundError";
+  }
+}
 function isExecutableFile(filePath) {
   try {
     const stat = fs2.statSync(filePath);
@@ -140,22 +155,30 @@ function isExecutableFile(filePath) {
     return false;
   }
 }
-function resolveAgyBinary(env = process.env) {
-  const override = env.AGY_BIN?.trim();
-  if (override)
-    return override;
-  const candidates = process.platform === "win32" ? ["agy.exe", "agy.cmd", "agy"] : ["agy"];
-  const pathDirs = (env.PATH ?? "").split(path2.delimiter).filter(Boolean);
-  for (const dir of pathDirs) {
-    for (const name of candidates) {
-      const candidate = path2.join(dir, name);
-      if (isExecutableFile(candidate))
-        return candidate;
+function resolveAgyBinary(env = process.env, platform = process.platform) {
+  const windows = platform === "win32";
+  const unquote = (value) => windows ? value.replace(/^"(.*)"$/, "$1") : value;
+  const override = unquote(env.AGY_BIN?.trim() ?? "");
+  if (override) {
+    if (windows && /\.(cmd|bat)$/i.test(override)) {
+      throw new Error("Set AGY_BIN to the native agy.exe, not a batch script.");
     }
+    return override.includes(path2.sep) || override.includes("/") ? path2.resolve(override) : override;
   }
-  const home = env.HOME || env.USERPROFILE || os2.homedir();
-  const fallbackPaths = process.platform === "win32" ? [
-    ...env.LOCALAPPDATA ? [path2.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe")] : [],
+  const searchPath = env.PATH ?? (windows ? env.Path : undefined) ?? "";
+  for (const dir of searchPath.split(windows ? ";" : ":").map(unquote)) {
+    if (!dir)
+      continue;
+    const candidate = path2.resolve(dir, windows ? "agy.exe" : "agy");
+    if (isExecutableFile(candidate))
+      return candidate;
+  }
+  const home = windows && env.USERPROFILE || env.HOME || os2.homedir();
+  const fallbackPaths = windows ? [
+    ...env.LOCALAPPDATA ? [
+      path2.join(env.LOCALAPPDATA, "agy", "bin", "agy.exe"),
+      path2.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe")
+    ] : [],
     ...home ? [path2.join(home, ".local", "bin", "agy.exe")] : []
   ] : [
     ...home ? [path2.join(home, ".local", "bin", "agy"), path2.join(home, "bin", "agy")] : [],
@@ -166,8 +189,10 @@ function resolveAgyBinary(env = process.env) {
   ];
   for (const candidate of fallbackPaths) {
     if (isExecutableFile(candidate))
-      return candidate;
+      return path2.resolve(candidate);
   }
+  if (windows)
+    throw new AgyNotFoundError("agy.exe");
   return "agy";
 }
 var MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024;
@@ -178,9 +203,6 @@ var DAY = 24 * 3600;
 var WEEK = 7 * DAY;
 var AGY_TIMEOUT_MS = 15000;
 var ERROR_MAX = 2000;
-function agyEnv() {
-  return withoutAmbientCredentials(process.env);
-}
 function windowSeconds(bucket) {
   const w = `${bucket.window ?? ""} ${bucket.id ?? ""}`.toLowerCase();
   if (w.includes("week") || w.includes("7d"))
@@ -210,14 +232,18 @@ function toWindow(bucket, seconds) {
   };
 }
 function toUsageData(output) {
-  const groups = output.command?.data?.groups ?? [];
-  const models = {};
+  const groups = output?.command?.data?.groups ?? [];
+  if (!Array.isArray(groups))
+    return failure("agy returned malformed quota groups.");
+  const models = Object.create(null);
   for (const group of groups) {
-    const name = group.name?.trim();
+    const name = typeof group?.name === "string" && group.name.trim();
     if (!name || !Array.isArray(group.buckets))
       continue;
-    const windows = {};
+    const windows = Object.create(null);
     for (const bucket of group.buckets) {
+      if (!bucket || typeof bucket !== "object" || bucket.window !== undefined && typeof bucket.window !== "string" || bucket.id !== undefined && typeof bucket.id !== "string")
+        continue;
       const seconds = windowSeconds(bucket);
       windows[windowKey(bucket, seconds)] = toWindow(bucket, seconds);
     }
@@ -225,9 +251,9 @@ function toUsageData(output) {
       models[name] = { windows };
   }
   if (Object.keys(models).length === 0) {
-    return failure(output.response?.trim() ? `agy reported no quota groups: ${output.response.trim()}` : "agy reported no quota groups. Sign in with `agy` and try again.");
+    return failure(typeof output?.response === "string" && output.response.trim() ? `agy reported no quota groups: ${output.response.trim()}` : "agy reported no quota groups. Sign in with `agy` and try again.");
   }
-  const windows = {};
+  const windows = Object.create(null);
   for (const model of Object.values(models)) {
     for (const [key, window] of Object.entries(model.windows)) {
       const current = windows[key];
@@ -240,10 +266,11 @@ function toUsageData(output) {
 function failure(error) {
   return { ok: false, configured: true, error: error.slice(0, ERROR_MAX), usage: null };
 }
-function runAgyQuota(binary = resolveAgyBinary(), cwd = defaultCwd(), home) {
+function runAgyQuota(binary, cwd = defaultCwd(), home, env = process.env) {
   return new Promise((resolve) => {
+    binary ??= resolveAgyBinary(env);
     const args = ["-p", "/quota", "--output-format", "json", ...home ? accountAgyArgs(home) : []];
-    const child = execFile(binary, args, { cwd, env: home ? accountAgyEnv(home, agyEnv()) : agyEnv(), timeout: AGY_TIMEOUT_MS, maxBuffer: 1e6 }, (error, stdout, stderr) => {
+    const child = childProcess.execFile(binary, args, { cwd, env: home ? accountAgyEnv(home, env) : withoutAmbientCredentials(env), windowsHide: true, timeout: AGY_TIMEOUT_MS, maxBuffer: 1e6 }, (error, stdout, stderr) => {
       if (error && error.code === "ENOENT") {
         resolve(failure(`agy was not found (${binary}). Install the Antigravity CLI or set AGY_BIN.`));
         return;
@@ -252,37 +279,46 @@ function runAgyQuota(binary = resolveAgyBinary(), cwd = defaultCwd(), home) {
       try {
         parsed = JSON.parse(stdout);
       } catch {}
-      if (!parsed) {
-        const detail = (stderr || error?.message || stdout || "no output").trim().split(`
+      if (error || !parsed) {
+        const detail = (stderr || error?.message || "invalid output").trim().split(`
 `).slice(-3).join(" ");
         resolve(failure(`agy /quota failed: ${detail}`));
         return;
       }
-      if (parsed.status && parsed.status !== "SUCCESS") {
-        resolve(failure(`agy /quota answered ${parsed.status}: ${(parsed.response ?? "").trim()}`));
-        return;
+      try {
+        if (parsed.status && parsed.status !== "SUCCESS") {
+          resolve(failure(`agy /quota answered ${parsed.status}: ${(parsed.response ?? "").trim()}`));
+        } else {
+          resolve(toUsageData(parsed));
+        }
+      } catch {
+        resolve(failure("agy returned malformed quota data."));
       }
-      resolve(toUsageData(parsed));
     });
     child.stdin?.end();
-  });
+  }).catch((err) => failure(err instanceof Error ? err.message : "Could not start agy."));
 }
-async function readAllQuotas(binary = resolveAgyBinary(), cwd = defaultCwd(), env = process.env) {
-  const accounts = [];
-  if (mainAccountEnabled(env)) {
-    accounts.push({ id: MAIN_ACCOUNT_ID, name: "Main", data: await runAgyQuota(binary, cwd) });
-  }
-  for (const account of readAccounts(env)) {
-    const home = accountHome(account.id, env);
-    const data = hasSavedLogin(home) ? await runAgyQuota(binary, cwd, home) : failure(`Not signed in. Run: agy-accounts login "${account.name}"`);
-    accounts.push({ id: account.id, name: account.name, data });
+async function readAllQuotas(binary, cwd = defaultCwd(), env = process.env, onProgress) {
+  const registry = readRegistry(env);
+  const accounts = registry.accounts.map(({ id, name }) => ({ id, name, data: failure("Reading quota…") }));
+  if (registry.mainEnabled)
+    accounts.unshift({ id: MAIN_ACCOUNT_ID, name: "Main", data: failure("Reading quota…") });
+  onProgress?.({ accounts });
+  for (const [index, { id, name }] of accounts.entries()) {
+    try {
+      const home = id === MAIN_ACCOUNT_ID ? undefined : accountHome(id, env);
+      const data = home && !hasSavedLogin(home) ? failure(`Not signed in. Run: oc-agy-acp login "${name}"`) : await runAgyQuota(binary, cwd, home, env);
+      accounts[index] = { id, name, data };
+    } catch {
+      accounts[index] = { id, name, data: failure("Could not read this account's folder.") };
+    }
   }
   return { accounts };
 }
 function defaultCwd() {
-  const dir = process.env.OPENCHAMBER_SERVICE_DATA_DIR || path3.join(os3.tmpdir(), "antigravity-quota");
+  const dir = process.env.OPENCHAMBER_SERVICE_DATA_DIR || path3.join(stateDir(), "quota");
   try {
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(dir, { recursive: true, mode: 448 });
   } catch {}
   return dir;
 }
@@ -296,17 +332,29 @@ if (!port || !serviceToken) {
 }
 var CACHE_MS = 60000;
 var inFlight;
+var partial;
 var cached;
-var readQuota = () => {
-  if (cached && Date.now() - cached.at < CACHE_MS)
-    return Promise.resolve(cached.data);
-  inFlight ??= readAllQuotas().then((data) => {
-    cached = data.accounts.some((a) => a.data.ok) ? { at: Date.now(), data } : undefined;
+var readQuota = async () => {
+  const started = Date.now();
+  if (cached && started - cached.at < CACHE_MS)
+    return cached.data;
+  inFlight ??= readAllQuotas(undefined, undefined, process.env, (progress) => {
+    partial = progress;
+  }).then((data) => {
+    cached = data.accounts.some((a) => a.data.ok) ? { at: started, data } : undefined;
     return data;
   }).finally(() => {
     inFlight = undefined;
+    partial = undefined;
   });
-  return inFlight;
+  let timer;
+  try {
+    return await Promise.race([inFlight, new Promise((resolve) => {
+      timer = setTimeout(() => resolve(partial ?? { accounts: [] }), 18000);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
 };
 var send = (res, status, body) => {
   res.writeHead(status, { "Content-Type": "application/json" });
@@ -317,12 +365,12 @@ var server = http.createServer((req, res) => {
     send(res, 401, { error: "unauthorized" });
     return;
   }
-  const url = new URL(req.url ?? "/", "http://127.0.0.1");
-  if (url.pathname === "/health") {
+  const pathname = req.url?.split("?", 1)[0];
+  if (pathname === "/health") {
     send(res, 200, { ok: true });
     return;
   }
-  if (url.pathname === "/usage" && req.method === "GET") {
+  if (pathname === "/usage" && req.method === "GET") {
     readQuota().then((data) => send(res, 200, data)).catch(() => send(res, 500, { error: "could not read the quota" }));
     return;
   }

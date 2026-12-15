@@ -17,18 +17,30 @@ if (!port || !serviceToken) {
  */
 const CACHE_MS = 60_000
 let inFlight: Promise<AccountsQuota> | undefined
+let partial: AccountsQuota | undefined
 let cached: { at: number; data: AccountsQuota } | undefined
-const readQuota = () => {
-  if (cached && Date.now() - cached.at < CACHE_MS) return Promise.resolve(cached.data)
-  inFlight ??= readAllQuotas()
+const readQuota = async () => {
+  const started = Date.now()
+  if (cached && started - cached.at < CACHE_MS) return cached.data
+  inFlight ??= readAllQuotas(undefined, undefined, process.env, (progress) => { partial = progress })
     .then((data) => {
-      cached = data.accounts.some((a) => a.data.ok) ? { at: Date.now(), data } : undefined
+      cached = data.accounts.some((a) => a.data.ok) ? { at: started, data } : undefined
       return data
     })
     .finally(() => {
       inFlight = undefined
+      partial = undefined
     })
-  return inFlight
+  // A slow account must not cost the whole section its 20 s host deadline.
+  // Keep the shared sequential read running and cache the completed result.
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([inFlight, new Promise<AccountsQuota>((resolve) => {
+      timer = setTimeout(() => resolve(partial ?? { accounts: [] }), 18_000)
+    })])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 const send = (res: http.ServerResponse, status: number, body: AccountsQuota | { ok: true } | { error: string }): void => {
@@ -41,12 +53,12 @@ const server = http.createServer((req, res) => {
     send(res, 401, { error: "unauthorized" })
     return
   }
-  const url = new URL(req.url ?? "/", "http://127.0.0.1")
-  if (url.pathname === "/health") {
+  const pathname = req.url?.split("?", 1)[0]
+  if (pathname === "/health") {
     send(res, 200, { ok: true })
     return
   }
-  if (url.pathname === "/usage" && req.method === "GET") {
+  if (pathname === "/usage" && req.method === "GET") {
     readQuota()
       .then((data) => send(res, 200, data))
       .catch(() => send(res, 500, { error: "could not read the quota" }))

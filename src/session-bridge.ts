@@ -9,7 +9,6 @@ import type { Plugin } from "@opencode/plugin/effect"
 import { Effect } from "effect"
 import { randomBytes } from "node:crypto"
 import fs from "node:fs"
-import os from "node:os"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import {
@@ -36,9 +35,11 @@ import {
   buildThinAcpPromptBlocks,
   extractToolResultsFromPrompt,
   hasNonAcpAssistantHistory,
+  isLocalStatusMessage,
+  latestUserTurn,
   isSyntheticRestartAfterError,
 } from "./history-sanitizer.js"
-import { MAIN_ACCOUNT_ID, accountProviderID } from "./account-ids.js"
+import { MAIN_ACCOUNT_ID, accountProviderID, stateDir } from "./accounts.js"
 import type { AcpMode, AcpSessionState } from "./rpc.js"
 import {
   buildKeptConversation,
@@ -178,6 +179,9 @@ interface BridgeSession {
   startLock?: Promise<void>
   /** Bumped by resetSession to invalidate in-flight ensureAcpSession starts. */
   startGeneration: number
+  interruptGeneration: number
+  deleted?: boolean
+  hasAttachmentDir?: boolean
   /**
    * Settles when the latest resetSession cleanup (including runStorageRemove)
    * finishes. Joiners and stale-start retries await it before reading storage
@@ -196,11 +200,21 @@ interface BridgeSession {
    * the same live proc. Never rejects; cleared on settle.
    */
   settlingPrompt?: Promise<void>
+  deliveryWrite?: Promise<void>
   /** Foreground reservations held by live doStream turns (excluded from idle LRU). */
   foregroundCount?: number
   /** agy's reply text while it compacts its conversation for a /compact. */
   compactOutput?: string[]
   lastContextUsed?: number
+}
+
+/** Keep a cancelled prompt as a barrier until agy has processed the cancellation. */
+function trackPrompt(s: BridgeSession, pending: Promise<AcpPromptResult>): void {
+  const settled = () => {
+    if (s.settlingPrompt === tracked) s.settlingPrompt = undefined
+  }
+  const tracked = pending.then(settled, settled)
+  s.settlingPrompt = tracked
 }
 
 interface WarmSpare {
@@ -211,15 +225,19 @@ interface WarmSpare {
 
 /** Where PDFs are copied for agy to read, like T3 Code's attachments folder. */
 function defaultAttachmentsDir(accountId: string = MAIN_ACCOUNT_ID): string {
-  const stateHome = process.env.XDG_STATE_HOME?.trim() || path.join(os.homedir(), ".local", "state")
   // Each account has its own folder, so resetting one account's session never
   // deletes another's files.
   const name = accountId === MAIN_ACCOUNT_ID ? "attachments" : `attachments-${accountId}`
-  return path.join(stateHome, "opencode-antigravity-acp", name)
+  return path.join(stateDir(), name)
 }
 
 function sessionAttachmentsDir(root: string, sessionID: string): string {
-  return path.join(root, sessionID.replace(/[^A-Za-z0-9_-]/g, "_"))
+  if (!/^[a-zA-Z0-9_-]{1,160}$/.test(sessionID) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(sessionID)) {
+    throw new Error("Invalid attachment session ID")
+  }
+  const existing = fs.lstatSync(root, { throwIfNoEntry: false })
+  if (existing && !existing.isDirectory()) throw new Error("Invalid attachment root")
+  return path.join(root, sessionID)
 }
 
 /** Keys of the main account; an extra account adds its ID after the prefix. */
@@ -234,6 +252,37 @@ function storageKeys(accountId: string) {
     catalog: `${scope}:model-catalog:v2`,
   }
 }
+
+async function removeStoredConversation(ctx: Plugin.Context, keys: ReturnType<typeof storageKeys>, sessionID: string) {
+  for (const prefix of [keys.session, keys.turns]) {
+    try {
+      await Effect.runPromise(ctx.storage.remove(`${prefix}${sessionID}`))
+    } catch {}
+  }
+}
+
+async function removeSessionAttachments(root: string, sessionID: string) {
+  try {
+    await fs.promises.rm(sessionAttachmentsDir(root, sessionID), { recursive: true, force: true })
+  } catch {}
+}
+
+/** Deletion also covers accounts with no active bridge (disabled, signed out or removed). */
+export async function deleteSessionData(
+  ctx: Plugin.Context,
+  sessionID: string,
+  accountIds: readonly string[],
+  bridges: ReadonlyMap<string, SessionBridgeManager>,
+) {
+  await Promise.all(accountIds.map(async (id) => {
+    const bridge = bridges.get(accountProviderID(id))
+    if (bridge) return bridge.deleteSession(sessionID)
+    await removeStoredConversation(ctx, storageKeys(id), sessionID)
+    await removeSessionAttachments(defaultAttachmentsDir(id), sessionID)
+  }))
+  await Effect.runPromise(ctx.storage.remove(`antigravity-acp:owner:${sessionID}`))
+}
+
 const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
 
 /**
@@ -276,8 +325,12 @@ export function quotaBucketForModel(modelID: string): QuotaBucket {
  * Everything else reaching the breaker is pool quota exhaustion.
  */
 function isGlobalBreakerError(message: string): boolean {
-  return /\(code 403\)|PERMISSION_DENIED/i.test(message)
+  return /\((?:ACP )?code 403\)|PERMISSION_DENIED/i.test(message)
 }
+
+// OpenCode storage is shared by the plugin's account bridges. Serialize only
+// competing first claims of the same session, never unrelated sessions.
+const ownerClaims = new Map<string, Promise<string | undefined>>()
 
 /**
  * Each account's model list, shared by every bridge of that account (one per
@@ -455,10 +508,11 @@ export class SessionBridgeManager {
   /** The OpenCode provider whose models run on this account. */
   readonly providerID: string
   private readonly keys: ReturnType<typeof storageKeys>
+  private readonly accountIds: readonly string[]
   /** Marks a reply as Antigravity's. */
   private readonly acpMarker: Record<string, { acp: true }>
   private sessions = new Map<string, BridgeSession>()
-  /** Until its own list is read, the main account shows the built-in list and an extra account none. */
+  /** Only models this account has actually advertised belong in the picker. */
   private catalog: readonly AcpDiscoveredModel[]
   private onCatalogChanged?: () => void
   private discoverModelsFn: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
@@ -493,31 +547,60 @@ export class SessionBridgeManager {
       readonly attachmentsDir?: string
       /** The account this bridge runs as; your normal agy login when omitted. */
       readonly account?: BridgeAccount
+      readonly accountIds?: readonly string[]
     },
   ) {
     this.auth = options?.auth ?? { method: "oauth-personal" }
     this.account = options?.account ?? MAIN_BRIDGE_ACCOUNT
     this.providerID = accountProviderID(this.account.id)
     this.keys = storageKeys(this.account.id)
+    this.accountIds = options?.accountIds ?? [MAIN_ACCOUNT_ID, this.account.id]
     // OpenCode stores a reply's metadata only under its provider's key.
     this.acpMarker = { [this.providerID]: { acp: true } }
     this.attachmentsDir = options?.attachmentsDir ?? defaultAttachmentsDir(this.account.id)
-    this.catalog = catalogs.get(this.account.id)?.models ?? (this.account.home ? [] : FALLBACK_MODELS)
+    this.catalog = catalogs.get(this.account.id)?.models ?? []
     this.onCatalogChanged = options?.onCatalogChanged
     this.discoverModelsFn =
       options?.discoverModels ??
       ((cwd) => discoverAcpModels(cwd, { auth: this.auth, accountHome: this.account.home }))
     const createProc = options?.createProc ?? ((opts: AcpProcessOptions) => new AcpProcess(opts))
-    this.createProcFn = (opts) => {
-      try {
-        fs.mkdirSync(this.attachmentsDir, { recursive: true, mode: 0o700 })
-      } catch {}
-      return createProc({
-        ...opts,
-        auth: this.auth,
-        ...(this.account.home ? { accountHome: this.account.home } : {}),
-        extraDirs: [...(opts.extraDirs ?? []), this.attachmentsDir],
-      })
+    this.createProcFn = (opts) => createProc({
+      ...opts,
+      auth: this.auth,
+      ...(this.account.home ? { accountHome: this.account.home } : {}),
+    })
+  }
+
+  private async sessionOwner(sessionID: string, claim: boolean): Promise<string | undefined> {
+    const owner = await Effect.runPromise(this.ctx.storage.get(`antigravity-acp:owner:${sessionID}`))
+    if (owner !== undefined) return typeof owner === "string" ? owner : "invalid"
+    // Before owner records, only a delivered turn proves ownership. A warm
+    // process can have an ACP ID on an account that never received a prompt.
+    let previous: string | undefined
+    for (const id of new Set(this.accountIds)) {
+      const turns = await Effect.runPromise(this.ctx.storage.get(`${storageKeys(id).turns}${sessionID}`))
+      if (!isDeliveredTurns(turns)) continue
+      if (previous) return "ambiguous"
+      previous = accountProviderID(id)
+    }
+    if (claim && (!previous || previous === this.providerID)) {
+      await Effect.runPromise(this.ctx.storage.set(`antigravity-acp:owner:${sessionID}`, this.providerID))
+      return this.providerID
+    }
+    return previous
+  }
+
+  private async ownsSession(sessionID: string, claim = false): Promise<boolean> {
+    try {
+      let pending = ownerClaims.get(sessionID)
+      if (!pending && claim) {
+        pending = this.sessionOwner(sessionID, true).finally(() => ownerClaims.delete(sessionID))
+        ownerClaims.set(sessionID, pending)
+      }
+      const owner = await (pending ?? this.sessionOwner(sessionID, false))
+      return owner === this.providerID || (!claim && owner === undefined)
+    } catch {
+      return false
     }
   }
 
@@ -537,20 +620,11 @@ export class SessionBridgeManager {
     input: { readonly bytes: Uint8Array; readonly filename: string },
   ): string {
     const dir = sessionAttachmentsDir(this.attachmentsDir, sessionID)
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
-    const safeName = input.filename.replace(/[^A-Za-z0-9._ -]/g, "_").replace(/^\.+/, "") || "attachment"
+    if (!fs.lstatSync(dir).isDirectory()) throw new Error("Invalid attachment folder")
+    const safeName = input.filename.replace(/[^A-Za-z0-9._ -]/g, "_").slice(0, 180).replace(/^\.+|[. ]+$/g, "") || "attachment.pdf"
     const file = path.join(dir, `${randomBytes(6).toString("hex")}-${safeName}`)
     fs.writeFileSync(file, input.bytes, { mode: 0o600, flag: "wx" })
     return pathToFileURL(file).href
-  }
-
-  private async removeSessionAttachments(sessionID: string): Promise<void> {
-    try {
-      await fs.promises.rm(sessionAttachmentsDir(this.attachmentsDir, sessionID), {
-        recursive: true,
-        force: true,
-      })
-    } catch {}
   }
 
   async loadCachedModels(): Promise<{ readonly stale: boolean; readonly changed: boolean }> {
@@ -709,6 +783,32 @@ export class SessionBridgeManager {
     return { until, reason: trimmed }
   }
 
+  private recordApiFailure(s: BridgeSession, message: string, modelID: string) {
+    const global = isGlobalBreakerError(message)
+    const bucket = global ? "global" : quotaBucketForModel(modelID)
+    s.lastError = this.tripCircuitBreaker(message, bucket).reason
+    const proc = s.proc
+    if (proc && !proc.isClosed && s.acpSessionId) proc.notifyCancel(s.acpSessionId)
+    if (global && proc) {
+      this.intentionallyDisposed.add(proc)
+      this.activeProcs.delete(proc)
+      s.proc = undefined
+      s.acpSessionId = undefined
+      s.lastModelId = undefined
+      s.settlingPrompt = undefined
+      void this.runStorageRemove(s.sessionID)
+      proc.killImmediate()
+    }
+    return bucket
+  }
+
+  private setupFailure(s: BridgeSession, error: unknown, modelID: string) {
+    const message = error instanceof Error ? error.message : String(error)
+    s.lastError = message.split("\n")[0]
+    if (API_ERROR_ABORT_PATTERN.test(message)) this.recordApiFailure(s, message, modelID)
+    return { stream: this.createImmediateTextStream(`Antigravity could not start this turn: ${s.lastError}`, "setup_failed") }
+  }
+
   /** Effective cooldown for a model: the global breaker wins, else its quota pool. */
   private cooldownForModel(modelID: string): { until: number; reason: string } | undefined {
     const now = Date.now()
@@ -717,6 +817,18 @@ export class SessionBridgeManager {
     const b = this.cooldownsByBucket.get(quotaBucketForModel(modelID))
     if (b && b.until > now) return b
     return undefined
+  }
+
+  private blockedByCooldown(modelID: string) {
+    const cooldown = this.cooldownForModel(modelID)
+    if (!cooldown) return undefined
+    const seconds = Math.ceil((cooldown.until - Date.now()) / 1000)
+    return {
+      stream: this.createImmediateTextStream(
+        `Antigravity ACP cooldown active (${seconds}s remaining) after upstream API error (${cooldown.reason}) to protect your account from retry loops.`,
+        "circuit_open",
+      ),
+    }
   }
 
   private activeCooldownForSession(s: BridgeSession | undefined): { until: number; reason: string } | undefined {
@@ -740,6 +852,7 @@ export class SessionBridgeManager {
         mode: "auto",
         lastError: null,
         startGeneration: 0,
+        interruptGeneration: 0,
       }
       this.sessions.set(sessionID, s)
     }
@@ -777,6 +890,7 @@ export class SessionBridgeManager {
     } catch {}
     if (this.isCircuitOpen()) return this.getState(sessionID ?? "")
     if (sessionID && sessionID.length > 0) {
+      if (!(await this.ownsSession(sessionID)) || this.disposed) return this.getState(sessionID)
       const s = this.getOrCreateSession(sessionID)
       if (!s.proc && !s.startLock) {
         // Pre-warm in the background; a real turn joins via startLock or reuses the install.
@@ -786,7 +900,9 @@ export class SessionBridgeManager {
         // tell the user when resume failed and the new session has no history.
         void this.ensureAcpSession(s, { retryOnStale: false, markResumeLost: true })
           .then(() => this.trackWarmedIdle(sessionID))
-          .catch(() => {})
+          .catch((error) => {
+            if (API_ERROR_ABORT_PATTERN.test(String(error))) this.recordApiFailure(s, String(error), s.lastModelId ?? "")
+          })
       }
       return this.getState(sessionID)
     }
@@ -804,15 +920,15 @@ export class SessionBridgeManager {
       const holder: { owner?: BridgeSession } = {}
       const proc = this.createProcFn({
         cwd: this.defaultCwd,
-        onUpdate: (_sid, update) => {
-          if (holder.owner) this.handleAcpUpdate(holder.owner, update)
+        onUpdate: (sid, update) => {
+          if (holder.owner?.proc === proc && holder.owner.acpSessionId === sid) this.handleAcpUpdate(holder.owner, update)
         },
         onPermissionRequest: (params) =>
-          holder.owner
+          holder.owner?.proc === proc
             ? this.handlePermissionRequest(holder.owner, params)
             : Promise.resolve({ outcome: "cancelled" as const }),
         onElicitation: (params) =>
-          holder.owner
+          holder.owner?.proc === proc
             ? this.handleElicitation(holder.owner, params)
             : Promise.resolve({ action: "decline" as const }),
         onExit: (code, signal, tail) => {
@@ -910,7 +1026,7 @@ export class SessionBridgeManager {
     if (!this.account.home) return undefined
     const msg = err instanceof Error ? err.message : String(err)
     if (!/Authentication required|No browser is available|not (signed|logged) in|sign in/i.test(msg)) return undefined
-    return `The Antigravity account "${this.account.name}" is not signed in. Run \`agy-accounts login "${this.account.name}"\` in a terminal, then send your message again.`
+    return `The Antigravity account "${this.account.name}" is not signed in. Run \`oc-agy-acp login "${this.account.name}"\` in a terminal, then send your message again.`
   }
 
   getState(sessionID: string): SessionPublicState {
@@ -932,79 +1048,69 @@ export class SessionBridgeManager {
 
   async setMode(sessionID: string, mode: AcpMode): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
-    s.mode = mode
+    if (s.startLock) await s.startLock.catch(() => {})
     if (s.proc && !s.proc.isClosed && s.acpSessionId) {
       try {
         await s.proc.setMode(s.acpSessionId, mode)
       } catch (err) {
         s.lastError = err instanceof Error ? err.message : String(err)
+        return this.getState(sessionID)
       }
     }
+    s.mode = mode
+    s.lastError = null
     return this.getState(sessionID)
   }
 
   async resetSession(sessionID: string): Promise<SessionPublicState> {
-    const s = this.sessions.get(sessionID)
-    if (s) {
-      // Publish a completion barrier BEFORE doing anything async: joiners in
-      // ensureAcpSession (and its stale-start retry) await this lock, so a
-      // replacement session never reads storage or spawns until our cleanup —
-      // including runStorageRemove below — has fully finished.
-      let releaseReset!: () => void
-      const resetGate = new Promise<void>((r) => {
-        releaseReset = r
-      })
-      const prevReset = s.resetLock
-      s.resetLock = resetGate
-      // A torn-down session is idle-warmed no longer; drop it so stale
-      // entries can't inflate the cap or get evicted later.
-      this.untrackWarmedIdle(sessionID)
-      try {
-        if (prevReset) {
-          try {
-            await prevReset
-          } catch {}
-        }
-        // Invalidate any in-flight ensureAcpSession start, then wait for it to
-        // settle so it cannot install a stale proc after we clean up.
-        // A foreground turn already awaiting ensureAcpSession retries after
-        // this reset; background warms never retry, so a reset stays torn down.
-        s.startGeneration++
-        const inFlight = s.startLock
-        if (inFlight) {
-          try {
-            await inFlight
-          } catch {}
-        }
-        await this.handleInterrupt(sessionID, "Session reset by user")
-        if (s.proc) {
-          const proc = s.proc
-          const acpSid = s.acpSessionId
-          this.intentionallyDisposed.add(proc)
-          s.proc = undefined
-          s.acpSessionId = undefined
-          if (acpSid) await proc.closeSession(acpSid)
-          await proc.dispose()
-          this.activeProcs.delete(proc)
-        }
-        s.acpSessionId = undefined
-        s.lastModelId = undefined
-        s.lastError = null
-        s.pendingResumeLost = undefined
-        s.settlingPrompt = undefined
-        s.lastContextUsed = undefined
-        this.untrackWarmedIdle(sessionID)
-        await this.runStorageRemove(sessionID)
-        await this.removeSessionAttachments(sessionID)
-      } finally {
-        if (s.resetLock === resetGate) s.resetLock = undefined
-        releaseReset()
+    const s = this.getOrCreateSession(sessionID)
+    // Publish the barrier before any await: even a stale start's retry must
+    // wait for the previous process and its stored ID to be removed.
+    let releaseReset!: () => void
+    const resetGate = new Promise<void>((resolve) => { releaseReset = resolve })
+    const prevReset = s.resetLock
+    s.resetLock = resetGate
+    this.untrackWarmedIdle(sessionID)
+    try {
+      if (prevReset) await prevReset
+      s.startGeneration++
+      if (s.startLock) await s.startLock.catch(() => {})
+      if (s.activeTurn || s.compactOutput) await this.handleInterrupt(sessionID, "Session reset by user")
+      // A pre-upgrade session may only have a delivery record, even if
+      // already warmed. Bind it before deleting that evidence.
+      if (s.deliveryWrite) await s.deliveryWrite
+      if (!s.deleted && (await this.loadDeliveredTurns(sessionID)) && !(await this.ownsSession(sessionID, true))) {
+        throw new Error("Cannot verify this Antigravity session's account. Reset cancelled.")
       }
+      if (s.proc) {
+        const proc = s.proc
+        const acpSid = s.acpSessionId
+        this.intentionallyDisposed.add(proc)
+        s.proc = undefined
+        s.acpSessionId = undefined
+        if (acpSid) await proc.closeSession(acpSid)
+        await proc.dispose()
+        this.activeProcs.delete(proc)
+      }
+      s.acpSessionId = undefined
+      s.lastModelId = undefined
+      s.lastError = null
+      s.pendingResumeLost = undefined
+      s.settlingPrompt = undefined
+      s.lastContextUsed = undefined
+      this.untrackWarmedIdle(sessionID)
+      await this.runStorageRemove(sessionID)
+      await removeSessionAttachments(this.attachmentsDir, sessionID)
+    } finally {
+      if (s.resetLock === resetGate) s.resetLock = undefined
+      releaseReset()
     }
     return this.getState(sessionID)
   }
 
   async deleteSession(sessionID: string): Promise<void> {
+    this.getOrCreateSession(sessionID).deleted = true
+    await ownerClaims.get(sessionID)?.catch(() => {})
     await this.resetSession(sessionID)
     const s = this.sessions.get(sessionID)
     if (s && !s.activeTurn && !s.startLock) {
@@ -1018,15 +1124,29 @@ export class SessionBridgeManager {
    * that doesn't exist yet. Resolves with what to show as the summary.
    */
   async compactSession(sessionID: string, modelID?: string): Promise<{ readonly ok: boolean; readonly text: string }> {
-    const s = this.sessions.get(sessionID) ?? this.getOrCreateSession(sessionID)
-    if (s.activeTurn || s.compactOutput) {
+    const s = this.getOrCreateSession(sessionID)
+    if (s.activeTurn || s.compactOutput || s.foregroundCount || s.settlingPrompt || s.resetLock) {
       return { ok: false, text: "Antigravity is busy in this session; run /compact again when it is idle." }
     }
-    if (!s.acpSessionId && !(await this.runStorageGet(sessionID))) {
+    const output: string[] = []
+    s.compactOutput = output
+    try {
+      return await this.runCompaction(s, output, modelID)
+    } finally {
+      if (s.compactOutput === output) s.compactOutput = undefined
+    }
+  }
+
+  private async runCompaction(s: BridgeSession, output: string[], modelID?: string) {
+    const { sessionID, interruptGeneration } = s
+    if (s.deliveryWrite) await s.deliveryWrite
+    const delivered = await this.loadDeliveredTurns(sessionID)
+    if (!delivered || !(await this.ownsSession(sessionID)) ||
+        delivered.acpSessionId !== (s.acpSessionId ?? await this.runStorageGet(sessionID))) {
       return { ok: false, text: "Antigravity has no conversation in this session yet, so there was nothing to compact." }
     }
     await this.loadPersistedCooldown()
-    const model = modelID ?? s.lastModelId ?? ""
+    const model = s.lastModelId ?? modelID ?? ""
     const cooldown = this.cooldownForModel(model)
     if (cooldown) {
       const secs = Math.ceil((cooldown.until - Date.now()) / 1000)
@@ -1038,27 +1158,21 @@ export class SessionBridgeManager {
       ensured = await this.ensureAcpSession(s)
     } catch (err) {
       const text = this.signInRequiredMessage(err) ?? (err instanceof Error ? err.message : String(err))
+      if (API_ERROR_ABORT_PATTERN.test(text)) this.recordApiFailure(s, text, model)
       return { ok: false, text: `Antigravity did not compact: ${text}` }
     }
-    if (ensured.resumeLost) {
+    if (ensured.resumeLost || s.pendingResumeLost) {
       return { ok: false, text: "Antigravity could not resume this session's conversation, so there was nothing to compact." }
     }
 
     const { proc, acpSessionId } = ensured
-    const output: string[] = []
-    s.compactOutput = output
+    if (s.deleted || interruptGeneration !== s.interruptGeneration || s.proc !== proc) {
+      return { ok: false, text: "Antigravity's compaction was cancelled." }
+    }
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       const pending = proc.prompt(acpSessionId, [{ type: "text", text: "/compact" }])
-      const tracked: Promise<void> = pending.then(
-        () => {
-          if (s.settlingPrompt === tracked) s.settlingPrompt = undefined
-        },
-        () => {
-          if (s.settlingPrompt === tracked) s.settlingPrompt = undefined
-        },
-      )
-      s.settlingPrompt = tracked
+      trackPrompt(s, pending)
       const result = await Promise.race([
         pending,
         new Promise<"timeout">((resolve) => {
@@ -1071,12 +1185,10 @@ export class SessionBridgeManager {
         return { ok: false, text: "Antigravity did not finish compacting in time; it was cancelled." }
       }
       if (result?.stopReason === "refusal" || API_ERROR_ABORT_PATTERN.test(said)) {
-        const bucket = quotaBucketForModel(s.lastModelId ?? model)
-        const rec = this.tripCircuitBreaker(said || "quota exhausted (stop reason: refusal)", bucket)
-        s.lastError = rec.reason
+        this.recordApiFailure(s, said || "quota exhausted (stop reason: refusal)", model)
         return { ok: false, text: `Antigravity did not compact: ${said || "the model quota is exhausted"}` }
       }
-      if (result?.stopReason === "cancelled") {
+      if (result?.stopReason === "cancelled" || interruptGeneration !== s.interruptGeneration) {
         return { ok: false, text: "Antigravity's compaction was cancelled." }
       }
       s.lastError = null
@@ -1084,24 +1196,21 @@ export class SessionBridgeManager {
       return { ok: true, text: said ? `Antigravity compacted its conversation.\n\n${said}` : "Antigravity compacted its conversation." }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      if (API_ERROR_ABORT_PATTERN.test(message)) {
-        const rec = this.tripCircuitBreaker(
-          message,
-          isGlobalBreakerError(message) ? "global" : quotaBucketForModel(s.lastModelId ?? model),
-        )
-        s.lastError = rec.reason
-      }
+      if (API_ERROR_ABORT_PATTERN.test(message)) this.recordApiFailure(s, message, model)
       return { ok: false, text: `Antigravity did not compact: ${message.split("\n")[0]}` }
     } finally {
       if (timer) clearTimeout(timer)
-      if (s.compactOutput === output) s.compactOutput = undefined
     }
   }
 
   async handleInterrupt(sessionID: string, reason = "Cancelled"): Promise<void> {
     const s = this.sessions.get(sessionID)
-    if (!s?.activeTurn) return
+    if (!s) return
+    s.interruptGeneration++
+    if (s.compactOutput && s.proc && s.acpSessionId) s.proc.notifyCancel(s.acpSessionId)
+    if (!s.activeTurn) return
     const turn = s.activeTurn
+    s.activeTurn = undefined
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -1128,7 +1237,6 @@ export class SessionBridgeManager {
       } catch {}
     }
     this.finishControllerWithError(turn, new Error(reason))
-    s.activeTurn = undefined
   }
 
   private finishTurnCleanStop(
@@ -1277,12 +1385,9 @@ export class SessionBridgeManager {
   }
 
   private async runStorageRemove(sessionID: string): Promise<void> {
-    try {
-      await Effect.runPromise(this.ctx.storage.remove(`${this.keys.session}${sessionID}`))
-    } catch {}
-    try {
-      await Effect.runPromise(this.ctx.storage.remove(`${this.keys.turns}${sessionID}`))
-    } catch {}
+    const write = this.sessions.get(sessionID)?.deliveryWrite
+    if (write) await write
+    return removeStoredConversation(this.ctx, this.keys, sessionID)
   }
 
   private async loadDeliveredTurns(sessionID: string): Promise<DeliveredTurns | undefined> {
@@ -1312,7 +1417,7 @@ export class SessionBridgeManager {
     // orphan procs are left behind. Each continue follows a settled await, so
     // the loop always terminates (return or single-spawner break).
     for (;;) {
-      if (this.disposed) throw new PluginDisposedError()
+      if (this.disposed || s.deleted) throw new PluginDisposedError()
       // A reset in progress tears down proc + storage; wait for its completion
       // barrier before reading storage or spawning a replacement.
       const reset = s.resetLock
@@ -1374,20 +1479,28 @@ export class SessionBridgeManager {
       let claimedSpare = false
       let reusedLiveProc = false
       const spare = this.warmSpare
+      const attachmentDir = sessionAttachmentsDir(this.attachmentsDir, s.sessionID)
+      const hasAttachmentDir = fs.existsSync(attachmentDir)
       if (s.proc && !s.proc.isClosed) {
         proc = s.proc
         reusedLiveProc = true
-      } else if (spare && !spare.proc.isClosed && spare.cwd === s.cwd && !spare.holder.owner) {
+      } else if (spare && !spare.proc.isClosed && spare.cwd === s.cwd && !spare.holder.owner && !hasAttachmentDir) {
         this.warmSpare = undefined
         spare.holder.owner = s
         proc = spare.proc
         claimedSpare = true
       } else {
+        if (hasAttachmentDir && !fs.lstatSync(attachmentDir).isDirectory()) throw new Error("Invalid attachment folder")
         proc = this.createProcFn({
           cwd: s.cwd,
-          onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
-          onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
-          onElicitation: (params) => this.handleElicitation(s, params),
+          extraDirs: hasAttachmentDir ? [attachmentDir] : [],
+          onUpdate: (sid, update) => {
+            if (s.proc === proc && sid === s.acpSessionId) this.handleAcpUpdate(s, update)
+          },
+          onPermissionRequest: async (params) => s.proc === proc
+            ? this.handlePermissionRequest(s, params) : { outcome: "cancelled" },
+          onElicitation: async (params) => s.proc === proc
+            ? this.handleElicitation(s, params) : { action: "cancel" },
           onExit: (code, signal, tail) => {
             this.handleProcExit(s, proc, code, signal, tail, disposedByBridge)
           },
@@ -1420,7 +1533,8 @@ export class SessionBridgeManager {
         if (storedId) {
           try {
             res = await proc.resumeSession({ sessionId: storedId, cwd: s.cwd })
-          } catch {
+          } catch (err) {
+            if (API_ERROR_ABORT_PATTERN.test(String(err))) throw err
             res = undefined
           }
           if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
@@ -1431,6 +1545,7 @@ export class SessionBridgeManager {
         if (!res?.sessionId) {
           res = await proc.newSession({ cwd: s.cwd })
         }
+        if (typeof res?.sessionId !== "string" || !res.sessionId) throw new Error("Antigravity returned no session ID.")
 
         if (this.disposed) throw new PluginDisposedError()
         // The session was reset while this start was in flight:
@@ -1447,6 +1562,8 @@ export class SessionBridgeManager {
           return
         }
         s.proc = proc
+        s.hasAttachmentDir = hasAttachmentDir
+        s.lastModelId = undefined
         s.acpSessionId = String(res.sessionId)
         s.lastError = null
         // A warm-driven *replacement* (a stored id existed but resume failed)
@@ -1473,8 +1590,14 @@ export class SessionBridgeManager {
           }
         }
 
-        if (s.mode !== "default") {
-          await proc.setMode(s.acpSessionId, s.mode).catch(() => {})
+        try {
+          await proc.setMode(s.acpSessionId, s.mode)
+        } catch (err) {
+          // Auto is optional (OS sandbox and account dependent). When not
+          // offered, explicitly request Ask rather than assuming Auto worked.
+          if (s.mode !== "auto" || API_ERROR_ABORT_PATTERN.test(String(err))) throw err
+          await proc.setMode(s.acpSessionId, "default")
+          s.mode = "default"
         }
         if (this.disposed) throw new PluginDisposedError()
       } catch (err) {
@@ -1529,7 +1652,6 @@ export class SessionBridgeManager {
     disposedByBridge = false,
   ): void {
     this.activeProcs.delete(proc)
-    this.untrackWarmedIdle(s.sessionID)
     if (
       disposedByBridge ||
       this.disposed ||
@@ -1538,6 +1660,7 @@ export class SessionBridgeManager {
     ) {
       return
     }
+    this.untrackWarmedIdle(s.sessionID)
     s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`
     s.acpSessionId = undefined
     s.lastModelId = undefined
@@ -1571,15 +1694,8 @@ export class SessionBridgeManager {
     s: BridgeSession,
     params: AcpPermissionRequestParams,
   ): Promise<AcpPermissionOutcome> {
-    const opts = params.options ?? []
-    const allowOpt =
-      opts.find((o) => o.kind === "allow_once") ??
-      opts.find((o) => o.kind === "allow_always" || o.optionId.includes("allow")) ??
-      opts[0]
-    const alwaysOpt = opts.find((o) => o.kind === "allow_always")
-    const denyOpt = opts.find(
-      (o) => o.kind === "reject_once" || o.kind === "reject_always" || o.optionId.includes("deny"),
-    )
+    const turn = s.activeTurn
+    if (!turn || (params.sessionId && params.sessionId !== s.acpSessionId)) return { outcome: "cancelled" }
 
     // agy sends its native multiple-choice questions through the permission
     // method; their options are answers, never approvals.
@@ -1587,14 +1703,15 @@ export class SessionBridgeManager {
       return this.askNativeChoiceQuestion(s, params)
     }
 
+    // agy itself handles Auto. A request that still reaches the client
+    // requires a decision, even in Auto. Never assume an arbitrary option
+    // or a permanent grant is equivalent to a one-time approval.
+    const opts = params.options ?? []
+    const allowOpt = opts.find((o) => o.kind === "allow_once")
+    if (!allowOpt?.optionId) return { outcome: "cancelled" }
+    const alwaysOpt = opts.find((o) => o.kind === "allow_always")
+    const denyOpt = opts.find((o) => o.kind === "reject_once")
     const toolName = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown")
-
-    if (s.mode === "auto") {
-      return allowOpt
-        ? { outcome: "selected", optionId: allowOpt.optionId }
-        : { outcome: "cancelled" }
-    }
-
     const title = String(params.toolCall?.title ?? toolName)
     const resources: string[] = []
     if (Array.isArray(params.toolCall?.locations)) {
@@ -1623,7 +1740,7 @@ export class SessionBridgeManager {
           },
         }),
       )
-      return allowOpt
+      return s.activeTurn === turn
         ? { outcome: "selected", optionId: allowOpt.optionId }
         : { outcome: "cancelled" }
     } catch {
@@ -1637,6 +1754,7 @@ export class SessionBridgeManager {
     s: BridgeSession,
     params: AcpElicitationRequestParams,
   ): Promise<AcpElicitationResponse> {
+    if (params.sessionId && params.sessionId !== s.acpSessionId) return { action: "cancel" }
     let bridged
     try {
       bridged = elicitationToQuestions(params)
@@ -1864,6 +1982,7 @@ export class SessionBridgeManager {
           }
           if (abortSignal.aborted) {
             onAbort()
+            return
           } else {
             abortSignal.addEventListener("abort", onAbort, { once: true })
             turn.controllerCleanup = () => abortSignal.removeEventListener("abort", onAbort)
@@ -2005,27 +2124,8 @@ export class SessionBridgeManager {
 
       if (API_ERROR_ABORT_PATTERN.test(text)) {
         turn.abortedOnApiError = true
-        if (isGlobalBreakerError(text)) {
-          // Fatal/auth-level: trip the global breaker and tear the session down.
-          const rec = this.tripCircuitBreaker(text, "global")
-          s.lastError = rec.reason
-          void this.runStorageRemove(s.sessionID)
-
-          const proc = s.proc
-          const sid = s.acpSessionId
-          s.proc = undefined
-          s.acpSessionId = undefined
-          s.lastModelId = undefined
-          s.settlingPrompt = undefined
-          if (proc) {
-            this.intentionallyDisposed.add(proc)
-            this.activeProcs.delete(proc)
-            if (!proc.isClosed) {
-              if (sid) proc.notifyCancel(sid)
-              proc.killImmediate()
-            }
-          }
-
+        const bucket = this.recordApiFailure(s, text, s.lastModelId ?? "")
+        if (bucket === "global") {
           this.finishTurnCleanStop(
             s,
             turn,
@@ -2033,16 +2133,6 @@ export class SessionBridgeManager {
             "api_error_halted",
           )
         } else {
-          // Model-pool quota: trip only this model's bucket and keep the live
-          // session intact (proc, acpSessionId, and storage all preserved) so
-          // switching to a healthy model in another pool resumes seamlessly.
-          const bucket = quotaBucketForModel(s.lastModelId ?? "")
-          const rec = this.tripCircuitBreaker(text, bucket)
-          s.lastError = rec.reason
-          if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-            s.proc.notifyCancel(s.acpSessionId)
-          }
-
           this.finishTurnCleanStop(
             s,
             turn,
@@ -2299,23 +2389,25 @@ export class SessionBridgeManager {
           }
         }
         const hdrs = options.headers ?? {}
-        const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
+        const sessionID = hdrs["x-opencode-session-id"]
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
         // Only the user's own turns reach agy. OpenCode's auxiliary requests
         // (compaction, generate) would send OpenCode-written prompts as turns.
-        const requestKind = String(hdrs["x-opencode-request-kind"] ?? "primary")
+        const requestKind = hdrs["x-opencode-request-kind"]
         if (requestKind === "title") {
           return { stream: bridge.createImmediateTextStream("Antigravity session", "local_title") }
         }
-        if (requestKind !== "primary") {
+        if (requestKind !== "primary" || !sessionID || !/^[A-Za-z0-9_-]{1,160}$/.test(sessionID)) {
           return {
             stream: bridge.createImmediateTextStream(
-              `Antigravity doesn't run OpenCode ${requestKind} requests. It manages its own context; send /compact to have Antigravity compact its conversation.`,
+              "Antigravity requires an interactive OpenCode session. Send a new message to continue.",
               "unsupported_request",
             ),
           }
         }
         const s = bridge.getOrCreateSession(sessionID)
+        const cancelled = () => ({ stream: bridge.createImmediateTextStream("Antigravity request cancelled.", "cancelled") })
+        if (s.deleted || options.abortSignal?.aborted) return cancelled()
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
         const existingTurn = s.activeTurn
@@ -2362,11 +2454,6 @@ export class SessionBridgeManager {
             })
             return { stream }
           }
-
-          // Mismatched turn (user interrupted & sent new prompt): tear down stale activeTurn
-          await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
-        } else if (existingTurn) {
-          await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
         }
 
         // T3 Code keeps a thread on one provider. A session that already has
@@ -2374,7 +2461,7 @@ export class SessionBridgeManager {
         // stays there: Antigravity is never handed that conversation. OpenCode
         // passes a reply's marker only to the provider that wrote it, so
         // another account's replies look like another model's here.
-        if (hasNonAcpAssistantHistory(options.prompt)) {
+        if (hasNonAcpAssistantHistory(options.prompt, bridge.providerID)) {
           return {
             stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history"),
           }
@@ -2400,22 +2487,25 @@ export class SessionBridgeManager {
           }
         }
 
+        const latest = latestUserTurn(options.prompt)
+        if (!latest) {
+          return { stream: bridge.createImmediateTextStream("Send a new message to continue.", "no_user_turn") }
+        }
+        if (existingTurn) await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
+        const interrupted = s.interruptGeneration
+        const stopped = () => s.deleted || bridge.disposed || options.abortSignal?.aborted || interrupted !== s.interruptGeneration
         await bridge.loadPersistedCooldown()
 
         // Per-pool breaker: the global cooldown blocks everything, otherwise
         // only the current turn's quota pool is gated — switching pools works
         // with zero lockout.
-        const activeCooldown = bridge.cooldownForModel(modelID)
-        if (activeCooldown) {
-          const secs = Math.ceil((activeCooldown.until - Date.now()) / 1000)
-          return {
-            stream: bridge.createImmediateTextStream(
-              `Antigravity ACP cooldown active (${secs}s remaining) after upstream API error (${activeCooldown.reason}) to protect your account from retry loops.`,
-              "circuit_open",
-            ),
-          }
-        }
+        const blocked = bridge.blockedByCooldown(modelID)
+        if (blocked) return blocked
 
+        if (stopped()) return cancelled()
+        if (s.compactOutput || s.foregroundCount || s.activeTurn) {
+          return { stream: bridge.createImmediateTextStream("Antigravity is busy in this session.", "busy") }
+        }
         // A real turn is starting on this session: it is no longer an idle
         // warmed session, so drop it from the LRU pool (eviction only bounds
         // sessions that never ran a turn).
@@ -2426,6 +2516,10 @@ export class SessionBridgeManager {
         // is installed (which then protects the session) or on early exit.
         s.foregroundCount = (s.foregroundCount ?? 0) + 1
         try {
+          if (!(await bridge.ownsSession(sessionID, true))) {
+            return { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") }
+          }
+          if (stopped()) return cancelled()
           // A quota-cancelled prompt resolves asynchronously server-side; don't
         // fire a new prompt on the same live proc until the previous one has
         // settled. `s.settlingPrompt` stays installed as the shared recovery
@@ -2485,24 +2579,15 @@ export class SessionBridgeManager {
         // The settling prompt may have tripped a pool breaker while we waited:
         // recheck AFTER the barrier (and before ensureAcpSession) so the
         // follow-up is blocked for that pool while unrelated pools proceed.
-        {
-          const postSettleCooldown = bridge.cooldownForModel(modelID)
-          if (postSettleCooldown) {
-            const secs = Math.ceil((postSettleCooldown.until - Date.now()) / 1000)
-            return {
-              stream: bridge.createImmediateTextStream(
-                `Antigravity ACP cooldown active (${secs}s remaining) after upstream API error (${postSettleCooldown.reason}) to protect your account from retry loops.`,
-                "circuit_open",
-              ),
-            }
-          }
-        }
+        const blockedAfterSettling = bridge.blockedByCooldown(modelID)
+        if (blockedAfterSettling) return blockedAfterSettling
 
         // Like T3 Code's rollback: when OpenCode's history no longer holds
         // a message agy received (revert, undo, edit), continuing agy's
         // session would answer from removed turns. Replace it with a fresh
         // session that gets the kept conversation instead.
         const turnHistory = readTurnHistory(options.prompt)
+        if (s.deliveryWrite) await s.deliveryWrite
         const delivered = await bridge.loadDeliveredTurns(sessionID)
         let rewound = false
         if (delivered && historyDiverged(delivered, turnHistory)) {
@@ -2516,8 +2601,25 @@ export class SessionBridgeManager {
 
         let ensured: { proc: AcpProcess; acpSessionId: string; resumeLost: boolean }
         try {
+          if (stopped()) return cancelled()
+          // --add-dir is fixed at spawn. A text-only warm process must be
+          // replaced once, resuming the same conversation, for the first PDF.
+          if (latest.some((p) => p.type === "file" && /^application\/pdf(?:;|$)/i.test(p.mediaType))) {
+            if (s.startLock) await s.startLock
+            const folder = sessionAttachmentsDir(bridge.attachmentsDir, sessionID)
+            fs.mkdirSync(folder, { recursive: true, mode: 0o700 })
+            if (s.proc && !s.hasAttachmentDir) {
+              const previous = s.proc
+              s.proc = undefined
+              bridge.intentionallyDisposed.add(previous)
+              bridge.activeProcs.delete(previous)
+              await previous.dispose()
+            }
+          }
           ensured = await bridge.ensureAcpSession(s)
         } catch (err) {
+          if (stopped()) return cancelled()
+          if (API_ERROR_ABORT_PATTERN.test(String(err))) return bridge.setupFailure(s, err, modelID)
           if (err instanceof PluginDisposedError || bridge.disposed) {
             return {
               stream: bridge.createImmediateTextStream(
@@ -2538,7 +2640,7 @@ export class SessionBridgeManager {
             s.lastError = signIn
             return { stream: bridge.createImmediateTextStream(signIn, "sign_in_required") }
           }
-          throw err
+          return bridge.setupFailure(s, err, modelID)
         }
         let { proc, acpSessionId, resumeLost } = ensured
         let ensuredGeneration = s.startGeneration
@@ -2546,30 +2648,34 @@ export class SessionBridgeManager {
         // Apply model + thinking level target. agy rejecting both forms is
         // reported, never replaced by whichever model the session had.
         const applyModelTarget = async (): Promise<void> => {
+          if (bridge.getModels().length) target = resolveAcpModelTarget(bridge.getModels(), modelID, variant)
           if (s.lastModelId !== target.acpModelId) {
+            s.lastModelId = undefined
             try {
               await proc.setModel(acpSessionId, target.acpModelId)
             } catch (setModelErr) {
+              if (API_ERROR_ABORT_PATTERN.test(String(setModelErr))) throw setModelErr
               // Runtimes that list base models take the model and level as config options.
               try {
                 await proc.setConfigOption(acpSessionId, "model", target.baseModelId)
                 if (target.thoughtLevel) {
                   await proc.setConfigOption(acpSessionId, "thought_level", target.thoughtLevel)
                 }
-              } catch {
+              } catch (configErr) {
+                if (API_ERROR_ABORT_PATTERN.test(String(configErr))) throw configErr
                 const reason = setModelErr instanceof Error ? setModelErr.message : String(setModelErr)
                 throw new UnavailableModelError(
                   `Antigravity did not accept the model "${target.acpModelId}" (${reason.split("\n")[0]}). Pick another Antigravity model.`,
                 )
               }
             }
-            s.lastModelId = target.acpModelId
+            if (s.startGeneration === ensuredGeneration) s.lastModelId = target.acpModelId
           }
         }
         try {
           await applyModelTarget()
         } catch (err) {
-          if (!(err instanceof UnavailableModelError)) throw err
+          if (!(err instanceof UnavailableModelError)) return bridge.setupFailure(s, err, modelID)
           s.lastError = err.message
           return { stream: bridge.createImmediateTextStream(err.message, "model_unavailable") }
         }
@@ -2586,15 +2692,18 @@ export class SessionBridgeManager {
           (s.proc !== undefined && s.proc !== proc) ||
           (s.acpSessionId !== undefined && s.acpSessionId !== acpSessionId)
         if (isStaleInstall()) {
-          const retry = await bridge.ensureAcpSession(s)
-          proc = retry.proc
-          acpSessionId = retry.acpSessionId
-          resumeLost = resumeLost || retry.resumeLost
-          ensuredGeneration = s.startGeneration
-          await applyModelTarget()
-          if (isStaleInstall()) {
-            throw new StaleAcpStartError()
+          if (stopped()) return cancelled()
+          try {
+            const retry = await bridge.ensureAcpSession(s)
+            proc = retry.proc
+            acpSessionId = retry.acpSessionId
+            resumeLost = resumeLost || retry.resumeLost
+            ensuredGeneration = s.startGeneration
+            await applyModelTarget()
+          } catch (err) {
+            return bridge.setupFailure(s, err, modelID)
           }
+          if (isStaleInstall()) return cancelled()
         }
 
         // Like T3 Code, only the user's latest message and its attachments go
@@ -2610,19 +2719,22 @@ export class SessionBridgeManager {
           // The warm deferred its storage write until this turn consumed the flag.
           await bridge.runStorageSet(sessionID, acpSessionId)
         }
+        if (stopped() || isStaleInstall()) return cancelled()
         const hasPriorTurns = options.prompt.some((m) => m.role === "assistant")
         const showResumeLost = (resumeLost || hadPendingResumeLost) && hasPriorTurns
         const promptBlocks = buildThinAcpPromptBlocks(options.prompt, {
           storeAttachment: (file) => bridge.storeAttachment(sessionID, file),
         })
-        const keptConversation = rewound ? buildKeptConversation(options.prompt) : undefined
+        const keptConversation = rewound
+          ? buildKeptConversation(options.prompt.filter((msg) => !isLocalStatusMessage(msg)))
+          : undefined
         if (keptConversation) promptBlocks.unshift({ type: "text", text: keptConversation })
         const deliveredRecord = recordDelivery(turnHistory, acpSessionId)
 
         const turn: ActiveTurn = {
           bufferedParts: [],
           partSeq: 0,
-           activeNativeTools: new Map(),
+          activeNativeTools: new Map(),
           relayedUpdateIds: new Set(),
           pendingQuestions: new Map(),
           dispatchedCallIds: new Set(),
@@ -2635,22 +2747,15 @@ export class SessionBridgeManager {
           if (rewound) bridge.emitLocalNotice(turn, REWIND_NOTICE)
           else if (showResumeLost) bridge.emitLocalNotice(turn, RESUME_LOST_NOTICE)
           const pending = proc.prompt(acpSessionId, promptBlocks)
-          if (deliveredRecord) void bridge.saveDeliveredTurns(sessionID, deliveredRecord)
-          // Track the in-flight prompt so a follow-up turn waits for a
-          // cancelled prompt to settle server-side before sending a new one
-          // on the same live proc. Never rejects; clears itself on settle.
-          const tracked: Promise<void> = pending.then(
-            () => {
-              if (s.settlingPrompt === tracked) s.settlingPrompt = undefined
-            },
-            () => {
-              if (s.settlingPrompt === tracked) s.settlingPrompt = undefined
-            },
-          )
-          s.settlingPrompt = tracked
+          if (deliveredRecord) {
+            s.deliveryWrite = bridge.saveDeliveredTurns(sessionID, deliveredRecord).finally(() => {
+              s.deliveryWrite = undefined
+            })
+          }
+          trackPrompt(s, pending)
           pending
             .then((res) => {
-              if (turn.abortedOnApiError || bridge.disposed) return
+              if (turn.abortedOnApiError || bridge.disposed || s.activeTurn !== turn) return
               turn.promptSettled = true
               turn.promptResult = res
               // agy reports an exhausted model quota as the `refusal` stop
@@ -2679,27 +2784,15 @@ export class SessionBridgeManager {
               }
             })
             .catch((err) => {
-              if (turn.abortedOnApiError || bridge.disposed) return
+              if (turn.abortedOnApiError || bridge.disposed || s.activeTurn !== turn) return
               turn.promptSettled = true
               const error = err instanceof Error ? err : new Error(String(err))
               turn.promptError = error
 
               if (API_ERROR_ABORT_PATTERN.test(error.message)) {
                 turn.abortedOnApiError = true
-                if (isGlobalBreakerError(error.message)) {
-                  // Fatal/auth-level: trip the global breaker and tear the session down.
-                  const rec = bridge.tripCircuitBreaker(error.message, "global")
-                  s.lastError = rec.reason
-                  void bridge.runStorageRemove(sessionID)
-                  bridge.intentionallyDisposed.add(proc)
-                  bridge.activeProcs.delete(proc)
-                  if (s.proc === proc) {
-                    s.proc = undefined
-                    s.acpSessionId = undefined
-                  }
-                  s.lastModelId = undefined
-                  s.settlingPrompt = undefined
-                  proc.killImmediate()
+                const bucket = bridge.recordApiFailure(s, error.message, s.lastModelId ?? modelID)
+                if (bucket === "global") {
                   bridge.finishTurnCleanStop(
                     s,
                     turn,
@@ -2707,17 +2800,6 @@ export class SessionBridgeManager {
                     "api_error_halted",
                   )
                 } else {
-                  // Model-pool quota: trip only this turn's bucket; keep the
-                  // live proc, session id, and storage so a healthy pool
-                  // resumes the same session seamlessly.
-                  const rec = bridge.tripCircuitBreaker(
-                    error.message,
-                    quotaBucketForModel(s.lastModelId ?? modelID),
-                  )
-                  s.lastError = rec.reason
-                  if (!proc.isClosed) {
-                    proc.notifyCancel(acpSessionId)
-                  }
                   bridge.finishTurnCleanStop(
                     s,
                     turn,

@@ -35,18 +35,18 @@ Click it to open the popover:
 
 | Mode | File edits | Shell commands |
 | :--- | :--- | :--- |
-| **Auto** *(default)* | approved | approved |
+| **Auto** *(default when available)* | handled by `agy` | `agy` approves safe commands and requests review for others |
 | **Accept edits** | approved | asks you |
 | **Ask** | asks you | asks you |
 | **Plan** | `agy` plans before it changes anything | |
 
-The mode is per session and is passed to `agy` as its own mode, so `agy` behaves as it does in the terminal. If `agy` changes its mode itself (for example leaving Plan), the pill follows.
+The mode is per session and is passed to `agy` as its own mode. If Auto is unavailable on your system, the plugin requests Ask. If `agy` changes its mode itself (for example leaving Plan), the pill follows.
 
 ### Approval prompts
 
-Outside Auto, `agy`'s permission requests become OpenCode permission prompts, and OpenCode's permission rules apply (actions are named `antigravity.<kind>`, such as `antigravity.edit` or `antigravity.execute`).
+In every mode, explicit `agy` permission requests go through OpenCode's permission rules and prompts (actions are named `antigravity.<kind>`, such as `antigravity.edit` or `antigravity.execute`). Background model discovery cannot grant approvals.
 
-- **Allow once** and **Reject** are always there.
+- If `agy` offers no one-time approval, the plugin cancels the request rather than granting permanent permission.
 - **Allow always** appears only when `agy` itself offers an "always allow" choice for that request, together with `agy`'s security warning. It saves an OpenCode rule for this project, which is broader than T3 Code's "Allow for this thread". Most requests don't offer it.
 
 ### Questions
@@ -112,7 +112,7 @@ Compacting a session in OpenCode is not a rewind: Antigravity's session continue
 
 ## Sessions with other models
 
-A session that already has replies from another OpenCode model, or from another Antigravity account, stays with it. Antigravity models decline to continue it and ask you to start a new session. Likewise, Antigravity's replies are not handed to other models as their history.
+Antigravity refuses a session with another provider's replies. The first interactive Antigravity request also binds the session to that account, even across compaction, `/agy-reset` and restarts. Start a new session to use a different account. If you select a non-Antigravity provider, OpenCode can send it the session history, including Antigravity tool calls and results converted to text.
 
 ## Resuming
 

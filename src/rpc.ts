@@ -2,6 +2,10 @@ import { Rpc } from "@opencode/plugin/rpc"
 
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
+export function isAcpSessionID(value: unknown): value is string {
+  return typeof value === "string" && /^ses[A-Za-z0-9_-]{1,157}$/.test(value)
+}
+
 export interface AcpSessionState {
   readonly sessionID: string
   readonly mode: AcpMode
@@ -22,7 +26,9 @@ export interface AcpSessionState {
 const sessionIdSchema = {
   type: "object",
   properties: {
-    sessionID: { type: "string" },
+    // OpenCode disables JSON Schema regex validation for RPCs. The server
+    // handlers validate the session ID before looking it up or mutating it.
+    sessionID: { type: "string", minLength: 4, maxLength: 160 },
     providerID: { type: "string" },
   },
   required: ["sessionID"],
@@ -71,7 +77,7 @@ export const AcpRpc = Rpc.define({
       input: {
         type: "object",
         properties: {
-          sessionID: { type: "string" },
+          sessionID: sessionIdSchema.properties.sessionID,
           providerID: { type: "string" },
           mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
         },
@@ -88,7 +94,7 @@ export const AcpRpc = Rpc.define({
       input: {
         type: "object",
         properties: {
-          sessionID: { type: "string" },
+          sessionID: { type: "string", maxLength: 160 },
           providerID: { type: "string" },
         },
         additionalProperties: false,

@@ -18,6 +18,9 @@ import path from "node:path";
 var MAIN_PROVIDER_ID = "antigravity-acp";
 var MAIN_ACCOUNT_ID = "main";
 var ACCOUNT_PROVIDER_PREFIX = `${MAIN_PROVIDER_ID}-`;
+function isExtraAccountId(id) {
+  return typeof id === "string" && /^[a-z0-9][a-z0-9-]{0,31}$/.test(id) && id !== MAIN_ACCOUNT_ID;
+}
 function accountProviderID(accountId) {
   return accountId === MAIN_ACCOUNT_ID ? MAIN_PROVIDER_ID : `${ACCOUNT_PROVIDER_PREFIX}${accountId}`;
 }
@@ -30,61 +33,87 @@ var ID_MAX = 32;
 function stateDir(env = process.env) {
   const override = env.ANTIGRAVITY_ACP_STATE_DIR?.trim();
   if (override)
-    return override;
-  const home = env.HOME || os.homedir();
+    return path.resolve(override);
+  const home = process.platform === "win32" && env.USERPROFILE || env.HOME || os.homedir();
   const stateHome = env.XDG_STATE_HOME?.trim() || path.join(home, ".local", "state");
-  return path.join(stateHome, "opencode-antigravity-acp");
+  return path.resolve(stateHome, "opencode-antigravity-acp");
 }
 function registryPath(env = process.env) {
   return path.join(stateDir(env), REGISTRY_FILE);
 }
 function accountHome(accountId, env = process.env) {
-  return path.join(stateDir(env), "accounts", accountId);
-}
-function isValidId(id) {
-  return typeof id === "string" && /^[a-z0-9][a-z0-9-]{0,31}$/.test(id) && id !== MAIN_ACCOUNT_ID;
-}
-function readRegistry(env) {
-  try {
-    return JSON.parse(fs.readFileSync(registryPath(env), "utf8"));
-  } catch {
-    return;
+  if (!isExtraAccountId(accountId))
+    throw new Error("Invalid Antigravity account ID");
+  const root = path.join(stateDir(env), "accounts");
+  const home = path.join(root, accountId);
+  for (const dir of [root, home, path.join(home, ACCOUNT_APP_DATA_DIR)]) {
+    const existing = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (existing && !existing.isDirectory())
+      throw new Error("Invalid Antigravity account folder.");
   }
+  return home;
 }
-function mainAccountEnabled(env = process.env) {
-  return readRegistry(env)?.main?.enabled !== false;
-}
-function readAccounts(env = process.env) {
-  const raw = readRegistry(env);
-  const list = raw?.accounts;
-  if (!Array.isArray(list))
-    return [];
-  const seen = new Set;
+function readRegistry(env = process.env) {
+  const file = registryPath(env);
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    if (error.code !== "ENOENT")
+      throw new Error(`Cannot read account registry: ${file}`);
+    raw = { accounts: [] };
+  }
+  if (!Array.isArray(raw?.accounts) || raw.version !== undefined && raw.version !== 1 || raw.main !== undefined && typeof raw.main?.enabled !== "boolean" || raw.retired !== undefined && (!Array.isArray(raw.retired) || !raw.retired.every(isExtraAccountId))) {
+    throw new Error(`Invalid account registry: ${file}`);
+  }
+  const retired = raw.retired ?? [];
+  const seen = new Set(retired);
   const accounts = [];
-  for (const item of list) {
+  for (const item of raw.accounts) {
     const id = item?.id;
     const name = item?.name;
-    if (!isValidId(id) || seen.has(id) || typeof name !== "string" || !name.trim())
+    if (!isExtraAccountId(id) || seen.has(id) || typeof name !== "string" || !name.trim())
       continue;
     seen.add(id);
-    const createdAt = item?.createdAt;
+    const createdAt = item.createdAt;
     accounts.push({ id, name: name.trim().slice(0, NAME_MAX), createdAt: typeof createdAt === "number" ? createdAt : 0 });
   }
-  return accounts;
+  return { accounts, retired, mainEnabled: raw.main?.enabled !== false };
 }
-function writeAccounts(accounts, env = process.env, mainEnabled = mainAccountEnabled(env)) {
+function writeAccounts(accounts, env = process.env, mainEnabled, expected) {
   const file = registryPath(env);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 448 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  const registry = { version: 1, ...mainEnabled ? {} : { main: { enabled: false } }, accounts };
-  fs.writeFileSync(tmp, `${JSON.stringify(registry, null, 2)}
-`, { mode: 384 });
-  fs.renameSync(tmp, file);
+  const tmp = `${file}.tmp`;
+  const fd = fs.openSync(tmp, "wx", 384);
+  try {
+    const current = readRegistry(env);
+    if (expected && JSON.stringify(expected) !== JSON.stringify(current)) {
+      throw new Error("The account list changed. Check oc-agy-acp list and try again.");
+    }
+    const active = new Set(accounts.map((a) => a.id));
+    if (current.retired.some((id) => active.has(id)))
+      throw new Error("Cannot reuse a removed account ID");
+    const retired = [...current.retired, ...current.accounts.map((a) => a.id).filter((id) => !active.has(id))];
+    const enabled = mainEnabled ?? current.mainEnabled;
+    const registry = { version: 1, ...enabled ? {} : { main: { enabled: false } }, accounts, retired };
+    fs.writeFileSync(fd, `${JSON.stringify(registry, null, 2)}
+`);
+    fs.closeSync(fd);
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try {
+      fs.closeSync(fd);
+    } catch {}
+    fs.rmSync(tmp, { force: true });
+    throw error;
+  }
 }
 function validateAccountName(name) {
   const trimmed = name.trim();
   if (!trimmed)
     throw new Error('Give the account a name, such as "Work".');
+  if (trimmed.startsWith("--"))
+    throw new Error("Account names cannot start with --.");
   if (trimmed.length > NAME_MAX)
     throw new Error(`Account names have at most ${NAME_MAX} characters.`);
   if (/[\u0000-\u001f\u007f]/.test(trimmed))
@@ -98,10 +127,11 @@ function newAccountId(name, taken) {
   const used = new Set(taken);
   used.add(MAIN_ACCOUNT_ID);
   const base = name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, ID_MAX - 3).replace(/-+$/, "") || "account";
-  if (!used.has(base))
+  if (!used.has(base) && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(base))
     return base;
   for (let n = 2;; n++) {
-    const id = `${base}-${n}`;
+    const suffix = `-${n}`;
+    const id = base.slice(0, ID_MAX - suffix.length) + suffix;
     if (!used.has(id))
       return id;
   }
@@ -114,6 +144,8 @@ function accountAgyArgs(home) {
   return ["--gemini_dir", home, "--app_data_dir", ACCOUNT_APP_DATA_DIR];
 }
 var AMBIENT_CREDENTIAL_ENV_KEYS = [
+  "GEMINI_HOME",
+  "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
   "GOOGLE_APPLICATION_CREDENTIALS",
@@ -198,6 +230,12 @@ function hasSavedLogin(home) {
 }
 
 // src/acp-client.ts
+class AgyNotFoundError extends Error {
+  constructor(binary) {
+    super(`Antigravity CLI ("${binary}") was not found. Install Antigravity CLI, sign in with "agy", and ensure "agy" is in PATH (or set AGY_BIN=/path/to/agy).`);
+    this.name = "AgyNotFoundError";
+  }
+}
 function isExecutableFile(filePath) {
   try {
     const stat = fs2.statSync(filePath);
@@ -209,22 +247,30 @@ function isExecutableFile(filePath) {
     return false;
   }
 }
-function resolveAgyBinary(env = process.env) {
-  const override = env.AGY_BIN?.trim();
-  if (override)
-    return override;
-  const candidates = process.platform === "win32" ? ["agy.exe", "agy.cmd", "agy"] : ["agy"];
-  const pathDirs = (env.PATH ?? "").split(path2.delimiter).filter(Boolean);
-  for (const dir of pathDirs) {
-    for (const name of candidates) {
-      const candidate = path2.join(dir, name);
-      if (isExecutableFile(candidate))
-        return candidate;
+function resolveAgyBinary(env = process.env, platform = process.platform) {
+  const windows = platform === "win32";
+  const unquote = (value) => windows ? value.replace(/^"(.*)"$/, "$1") : value;
+  const override = unquote(env.AGY_BIN?.trim() ?? "");
+  if (override) {
+    if (windows && /\.(cmd|bat)$/i.test(override)) {
+      throw new Error("Set AGY_BIN to the native agy.exe, not a batch script.");
     }
+    return override.includes(path2.sep) || override.includes("/") ? path2.resolve(override) : override;
   }
-  const home = env.HOME || env.USERPROFILE || os2.homedir();
-  const fallbackPaths = process.platform === "win32" ? [
-    ...env.LOCALAPPDATA ? [path2.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe")] : [],
+  const searchPath = env.PATH ?? (windows ? env.Path : undefined) ?? "";
+  for (const dir of searchPath.split(windows ? ";" : ":").map(unquote)) {
+    if (!dir)
+      continue;
+    const candidate = path2.resolve(dir, windows ? "agy.exe" : "agy");
+    if (isExecutableFile(candidate))
+      return candidate;
+  }
+  const home = windows && env.USERPROFILE || env.HOME || os2.homedir();
+  const fallbackPaths = windows ? [
+    ...env.LOCALAPPDATA ? [
+      path2.join(env.LOCALAPPDATA, "agy", "bin", "agy.exe"),
+      path2.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe")
+    ] : [],
     ...home ? [path2.join(home, ".local", "bin", "agy.exe")] : []
   ] : [
     ...home ? [path2.join(home, ".local", "bin", "agy"), path2.join(home, "bin", "agy")] : [],
@@ -235,19 +281,21 @@ function resolveAgyBinary(env = process.env) {
   ];
   for (const candidate of fallbackPaths) {
     if (isExecutableFile(candidate))
-      return candidate;
+      return path2.resolve(candidate);
   }
+  if (windows)
+    throw new AgyNotFoundError("agy.exe");
   return "agy";
 }
 var MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024;
 
 // src/cli.ts
-var USAGE = `Usage: agy-accounts <command>
+var USAGE = `Usage: oc-agy-acp <command>
 
   list                   Accounts, their OpenCode provider and whether they are signed in
   main on|off            Offer or stop offering your normal agy login ("Antigravity (ACP)")
   add <name>             Add an account, such as "Work", and sign it in
-  login <name>           Sign the account in again (or into another Google account)
+  login <name>           Sign the same account in again; use add for a different login
   logout <name>          Delete the account's saved Google login
   rename <name> <new>    Change the name OpenCode shows
   remove <name> [--yes]  Remove the account and delete its folder
@@ -265,7 +313,7 @@ function need(accounts, query) {
   const account = findAccount(accounts, query);
   if (!account) {
     const names = accounts.map((a) => `"${a.name}"`).join(", ");
-    throw new CliError(`No account "${query}". ${names ? `Accounts: ${names}.` : "Add one with: agy-accounts add <name>"}`);
+    throw new CliError(`No account "${query}". ${names ? `Accounts: ${names}.` : "Add one with: oc-agy-acp add <name>"}`);
   }
   return account;
 }
@@ -295,7 +343,9 @@ async function main(argv) {
   const [command, ...rest] = argv;
   const flags = new Set(rest.filter((a) => a.startsWith("--")));
   const args = rest.filter((a) => !a.startsWith("--"));
-  const accounts = readAccounts();
+  const registry = readRegistry();
+  const { accounts, mainEnabled, retired } = registry;
+  const save = (next, enabled = mainEnabled) => writeAccounts(next, process.env, enabled, registry);
   switch (command) {
     case "list":
     case "ls":
@@ -307,7 +357,7 @@ async function main(argv) {
         [
           "Main",
           "antigravity-acp",
-          mainAccountEnabled() ? "your normal agy login (~/.gemini)" : "off (agy-accounts main on)"
+          mainEnabled ? "your normal agy login (~/.gemini)" : "off (oc-agy-acp main on)"
         ],
         ...accounts.map((a) => [
           a.name,
@@ -320,14 +370,14 @@ async function main(argv) {
         console.log(`${r[0].padEnd(widths[0])}  ${r[1].padEnd(widths[1])}  ${r[2]}`);
       if (accounts.length === 0)
         console.log(`
-No extra accounts yet. Add one with: agy-accounts add <name>`);
+No extra accounts yet. Add one with: oc-agy-acp add <name>`);
       return 0;
     }
     case "main": {
       const value = args[0];
       if (value !== "on" && value !== "off")
-        throw new CliError("Usage: agy-accounts main on|off");
-      writeAccounts(accounts, process.env, value === "on");
+        throw new CliError("Usage: oc-agy-acp main on|off");
+      save(accounts, value === "on");
       console.log(value === "on" ? 'OpenCode offers your normal agy login again as "Antigravity (ACP)". Restart OpenCode.' : `OpenCode and the quota section no longer use your normal agy login. Restart OpenCode; "Antigravity (ACP)" disappears. Sessions on it stay readable but can't continue.`);
       return 0;
     }
@@ -336,17 +386,16 @@ No extra accounts yet. Add one with: agy-accounts add <name>`);
       if (findAccount(accounts, name))
         throw new CliError(`An account named "${name}" already exists.`);
       const account = {
-        id: newAccountId(name, accounts.map((a) => a.id)),
+        id: newAccountId(name, [...retired, ...accounts.map((a) => a.id)]),
         name,
         createdAt: Date.now()
       };
-      prepareAccountHome(account.id);
-      writeAccounts([...accounts, account]);
+      save([...accounts, account]);
       console.log(`Added "${name}" as the OpenCode provider "Antigravity (${name})" (${accountProviderID(account.id)}).`);
       const ok = await runLogin(account);
       console.log(ok ? `
 "${name}" is signed in. Restart OpenCode, then pick a model under "Antigravity (${name})".` : `
-"${name}" is not signed in yet. Run: agy-accounts login "${name}"`);
+"${name}" is not signed in yet. Run: oc-agy-acp login "${name}"`);
       return ok ? 0 : 1;
     }
     case "login": {
@@ -368,13 +417,13 @@ No extra accounts yet. Add one with: agy-accounts add <name>`);
     }
     case "rename": {
       if (args.length !== 2)
-        throw new CliError("Usage: agy-accounts rename <name> <new name> (quote names with spaces)");
+        throw new CliError("Usage: oc-agy-acp rename <name> <new name> (quote names with spaces)");
       const account = need(accounts, args[0]);
       const name = validateAccountName(args[1]);
       const clash = findAccount(accounts, name);
       if (clash && clash.id !== account.id)
         throw new CliError(`An account named "${name}" already exists.`);
-      writeAccounts(accounts.map((a) => a.id === account.id ? { ...a, name } : a));
+      save(accounts.map((a) => a.id === account.id ? { ...a, name } : a));
       console.log(`Renamed "${account.name}" to "${name}". Its provider stays ${accountProviderID(account.id)}; restart OpenCode to see the new name.`);
       return 0;
     }
@@ -391,7 +440,7 @@ Type the account name to confirm: `);
           return 1;
         }
       }
-      writeAccounts(accounts.filter((a) => a.id !== account.id));
+      save(accounts.filter((a) => a.id !== account.id));
       fs3.rmSync(accountHome(account.id), { recursive: true, force: true });
       console.log(`Removed "${account.name}". Restart OpenCode; sessions that used it stay readable but can't continue.`);
       return 0;

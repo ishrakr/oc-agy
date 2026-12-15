@@ -35,7 +35,7 @@ const MODE_OPTIONS: ReadonlyArray<{
   readonly label: string
   readonly detail: string
 }> = [
-  { id: "auto", label: "Auto", detail: "Approves edits and shell commands automatically." },
+  { id: "auto", label: "Auto", detail: "Antigravity approves safe actions and asks about the rest." },
   {
     id: "accept-edits",
     label: "Accept edits",
@@ -318,6 +318,11 @@ export default Plugin.define({
       if (previous === providerID) return
       providerOf.set(sessionID, providerID)
       if (previous === undefined) return
+      appliedGen.set(sessionID, nextGen(sessionID))
+      getSessionSignal(sessionID)[1](undefined)
+      clearTimeout(startingPollTimers.get(sessionID))
+      startingPollTimers.delete(sessionID)
+      startingPollAttempts.delete(sessionID)
       loaded.delete(sessionID)
       warmedSessions.delete(sessionID)
       failedAt.delete(sessionID)
@@ -346,17 +351,10 @@ export default Plugin.define({
     const updateSessionState = (sessionID: string, next: AcpSessionState, gen: number) => {
       if (gen < (appliedGen.get(sessionID) ?? 0)) return
       appliedGen.set(sessionID, gen)
-      const [readState, setState] = getSessionSignal(sessionID)
-      const prev = untrack(readState)
+      const [, setState] = getSessionSignal(sessionID)
       loaded.add(sessionID)
       failedAt.delete(sessionID)
       setState(next)
-      if (prev?.starting && !next.starting && !next.connected) {
-        // A previously-starting session settled without connecting (warm failed
-        // quietly or the proc died on arrival): clear the warm marker so a
-        // later selection retries instead of pinning the miss forever.
-        warmedSessions.delete(sessionID)
-      }
       if (!next.starting) startingPollAttempts.delete(sessionID)
       // Keep polling while the session is still starting so the pill animates
       // Standby -> Starting... -> Connected even for slow cold spawns.
@@ -371,7 +369,7 @@ export default Plugin.define({
       directory?: string,
       force = false,
     ): Promise<void> => {
-      if (!sessionID || ctx.signal.aborted) return Promise.resolve()
+      if (!sessionID || !providerOf.get(sessionID) || ctx.signal.aborted) return Promise.resolve()
       if (!force) {
         if (loaded.has(sessionID) || inFlight.has(sessionID)) return Promise.resolve()
         const lastFail = failedAt.get(sessionID)
@@ -387,7 +385,7 @@ export default Plugin.define({
           updateSessionState(sessionID, next, gen)
         })
         .catch(() => {
-          failedAt.set(sessionID, Date.now())
+          if (gen >= (appliedGen.get(sessionID) ?? 0)) failedAt.set(sessionID, Date.now())
         })
         .finally(() => {
           inFlight.delete(sessionID)
@@ -414,27 +412,19 @@ export default Plugin.define({
     // synchronous state read in show().
     const warmAcpSession = (sessionID: string, directory?: string) => {
       if (!sessionID || ctx.signal.aborted) return
-      if (warmedSessions.has(sessionID)) {
-        // An evicted/disconnected session may re-warm when reselected: a stale
-        // warm marker must not pin the miss forever.
-        const cur = untrack(() => getSessionSignal(sessionID)[0]())
-        if (cur?.connected || cur?.starting) return
-        warmedSessions.delete(sessionID)
-      }
+      // show() runs again on each signal update. A disconnected reply (e.g.
+      // cooldown) must not issue another warm for the same selection.
+      if (warmedSessions.has(sessionID)) return
       warmedSessions.add(sessionID)
       const gen = nextGen(sessionID)
       void getRpc()
         .warmSession({ sessionID, ...accountOf(sessionID) }, buildOpts(directory))
         .then((next: AcpSessionState) => {
           if (ctx.signal.aborted) return
-          if (!next.starting && !next.connected) {
-            // Quiet no-op (circuit open / disposed): allow a later retry.
-            warmedSessions.delete(sessionID)
-          }
           updateSessionState(sessionID, next, gen)
         })
         .catch(() => {
-          warmedSessions.delete(sessionID)
+          if (gen >= (appliedGen.get(sessionID) ?? 0)) failedAt.set(sessionID, Date.now())
         })
     }
 
@@ -683,13 +673,15 @@ export default Plugin.define({
       order: -10,
       show(input): ComposerPillView | undefined {
         const model = input.screen.composer.model()
-        if (!isAntigravityProvider(model?.providerID)) return undefined
-
         const sessionID = input.session.id
+        if (!isAntigravityProvider(model?.providerID)) {
+          if (providerOf.has(sessionID)) untrack(() => trackProvider(sessionID, ""))
+          return undefined
+        }
         untrack(() => trackProvider(sessionID, model.providerID))
         const directory = input.session.directory
         const [readState] = untrack(() => getSessionSignal(sessionID))
-        scheduleInitialFetch(sessionID, directory)
+        if (warmedSessions.has(sessionID)) scheduleInitialFetch(sessionID, directory)
         // Pre-warm `agy acp` on selection/mount and on session switches while
         // an Antigravity model stays selected — pill goes Standby -> Starting... -> Connected.
         untrack(() => warmAcpSession(sessionID, directory))
@@ -732,7 +724,10 @@ export default Plugin.define({
 
     const currentSessionTarget = () => {
       const cur = ctx.sessions.current()
-      if (!cur) return undefined
+      if (!cur || !providerOf.get(cur.id)) {
+        ctx.toast.show({ title: "Select an Antigravity model first", variant: "error" })
+        return undefined
+      }
       const directory = (cur as { readonly directory?: string }).directory ?? cur.location?.directory
       return { sessionID: cur.id, directory }
     }
@@ -770,8 +765,9 @@ export default Plugin.define({
         slash: { name: "agy-reload" },
         run: async () => {
           const target = currentSessionTarget()
-          const res = await getRpc().reloadModels(target ? accountOf(target.sessionID) : {}, buildOpts(target?.directory))
-          if (target) void fetchState(target.sessionID, target.directory, true)
+          if (!target) return
+          const res = await getRpc().reloadModels(accountOf(target.sessionID), buildOpts(target.directory))
+          void fetchState(target.sessionID, target.directory, true)
           ctx.toast.show({
             title: "Antigravity models refreshed",
             description: `${res.modelCount} models for this account`,

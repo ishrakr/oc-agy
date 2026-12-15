@@ -2,6 +2,16 @@
 
 Versions of the plugin (`package.json`). The OpenChamber quota extension has its own version, noted where it changed.
 
+## Unreleased
+
+- Renamed the accounts command to `oc-agy-acp`. Update scripts that invoke `agy-accounts`.
+- Bound sessions to the selected account across compaction, reset and restart. Disabled, signed-out and unknown providers no longer route to Main. Removed account IDs stay retired.
+- Honored ACP v1 capabilities and empty resume responses, stopped automatic approvals of explicit permission requests, and guarded cancelled, auxiliary and competing compaction requests.
+- Validated session IDs in the plugin handlers so ACP controls work with OpenCode 2.5's RPC schema restrictions.
+- Scoped PDF access to the current session, fixed cleanup after restart and detected edits to same-named attachments.
+- Fixed native Windows CLI discovery, process-tree cleanup and Windows paths in diffs. Added Linux, macOS and Windows CI jobs.
+- Quota extension: isolated malformed CLI responses and added partial results before the host deadline.
+
 ## 0.7.2 (2026-12-07)
 
 - Fixed: a session that switched from Antigravity to another model stopped with "OpenAI Chat assistant messages only support text, reasoning, and tool-call content for now" (or the Anthropic Messages version) as soon as OpenCode compacted it. Antigravity's own tool calls were turned into text only for normal turns, not for compaction, generate and title requests. They now are for all of them.

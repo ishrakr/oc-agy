@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { Effect } from "effect"
+import { Effect, Stream } from "effect"
+import plugin from "../src/index.js"
 import { AcpProcess } from "../src/acp-client.js"
 import {
   accountAgyEnv,
@@ -15,15 +16,16 @@ import {
   newAccountId,
   prepareAccountHome,
   readAccounts,
+  readRegistry,
   savedLoginFiles,
   validateAccountName,
   writeAccounts,
 } from "../src/accounts.js"
 import { hasNonAcpAssistantHistory, isLocalStatusMessage } from "../src/history-sanitizer.js"
-import { FOREIGN_HISTORY_MESSAGE, SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
+import { FOREIGN_HISTORY_MESSAGE, SessionBridgeManager, deleteSessionData, resetSharedCatalogForTests } from "../src/session-bridge.js"
 
 function tempDir(): string {
-  return fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "agy-accounts-"))
+  return fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "oc-agy-acp-"))
 }
 
 function makeCtx(store = new Map<string, unknown>()) {
@@ -71,6 +73,8 @@ describe("account registry", () => {
     expect(newAccountId("Main!", [])).toBe("main-2")
     expect(newAccountId("Ünïcode Work", [])).toBe("unicode-work")
     expect(newAccountId("!!!", [])).toBe("account")
+    expect(newAccountId("CON", [])).toBe("con-2")
+    expect(newAccountId("lpt1", [])).toBe("lpt1-2")
     expect(() => validateAccountName("  ")).toThrow()
     expect(() => validateAccountName("main")).toThrow()
     expect(() => validateAccountName("a\nb")).toThrow()
@@ -84,7 +88,7 @@ describe("account registry", () => {
       expect(readAccounts(env)).toEqual([])
       writeAccounts([{ id: "work", name: "Work", createdAt: 1 }], env)
       expect(readAccounts(env)).toEqual([{ id: "work", name: "Work", createdAt: 1 }])
-      expect(fs.statSync(path.join(dir, "accounts.json")).mode & 0o777).toBe(0o600)
+      if (process.platform !== "win32") expect(fs.statSync(path.join(dir, "accounts.json")).mode & 0o777).toBe(0o600)
       fs.writeFileSync(
         path.join(dir, "accounts.json"),
         JSON.stringify({
@@ -111,6 +115,28 @@ describe("account registry", () => {
     }
   })
 
+  test("registry errors, stale writers and removed provider IDs cannot replace an account", () => {
+    const dir = tempDir()
+    const env = { ANTIGRAVITY_ACP_STATE_DIR: dir }
+    try {
+      const original = readRegistry(env)
+      const work = { id: "work", name: "Work", createdAt: 1 }
+      writeAccounts([work], env, false, original)
+      expect(() => writeAccounts([], env, true, original)).toThrow(/changed/)
+      expect(mainAccountEnabled(env)).toBe(false)
+      writeAccounts([], env)
+      expect(newAccountId("Work", readRegistry(env).retired)).toBe("work-2")
+      expect(() => writeAccounts([work], env)).toThrow(/reuse/)
+      const file = path.join(dir, "accounts.json")
+      fs.writeFileSync(file, "{")
+      expect(() => mainAccountEnabled(env)).toThrow(/registry/)
+      expect(() => writeAccounts([], env, true)).toThrow(/registry/)
+      expect(fs.readFileSync(file, "utf8")).toBe("{")
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("an account folder links your rules and skills and starts signed out", () => {
     const dir = tempDir()
     try {
@@ -120,8 +146,12 @@ describe("account registry", () => {
       fs.writeFileSync(path.join(userHome, ".gemini", "jetski-standalone-oauth-token"), "main login")
       const env = { ...process.env, HOME: userHome, ANTIGRAVITY_ACP_STATE_DIR: path.join(dir, "state") }
       const home = prepareAccountHome("work", env)
-      expect(fs.readFileSync(path.join(home, "AGENTS.md"), "utf8")).toBe("rules")
-      expect(fs.lstatSync(path.join(home, "config", "skills")).isSymbolicLink()).toBe(true)
+      if (process.platform === "win32") {
+        expect(fs.existsSync(path.join(home, "AGENTS.md"))).toBe(false)
+      } else {
+        expect(fs.readFileSync(path.join(home, "AGENTS.md"), "utf8")).toBe("rules")
+        expect(fs.lstatSync(path.join(home, "config", "skills")).isSymbolicLink()).toBe(true)
+      }
       expect(hasSavedLogin(home)).toBe(false)
       fs.writeFileSync(path.join(home, "antigravity-acp", "antigravity-oauth-token"), "x")
       expect(savedLoginFiles(home)).toEqual([path.join(home, "antigravity-acp", "antigravity-oauth-token")])
@@ -149,14 +179,110 @@ describe("account registry", () => {
 })
 
 describe("account bridges", () => {
+  test("deletion clears disabled and retired accounts without touching another session", async () => {
+    const dir = tempDir()
+    const previous = process.env.ANTIGRAVITY_ACP_STATE_DIR
+    try {
+      process.env.ANTIGRAVITY_ACP_STATE_DIR = dir
+      const store = new Map<string, unknown>([
+        ["antigravity-acp:owner:ses_old", "antigravity-acp-work"],
+        ["antigravity-acp:account:work:turns:ses_old", {}],
+        ["antigravity-acp:session:ses_old", "warm"],
+        ["antigravity-acp:session:ses_keep", "keep"],
+      ])
+      const root = path.join(dir, "attachments-work")
+      for (const sid of ["ses_old", "ses_keep"]) fs.mkdirSync(path.join(root, sid), { recursive: true })
+      const ctx = makeCtx(store)
+      await deleteSessionData(ctx, "ses_old", ["main", "work"], new Map())
+      await deleteSessionData(ctx, "..", ["main", "work"], new Map())
+      expect([...store.keys()]).toEqual(["antigravity-acp:session:ses_keep"])
+      expect(fs.readdirSync(root)).toEqual(["ses_keep"])
+    } finally {
+      if (previous === undefined) delete process.env.ANTIGRAVITY_ACP_STATE_DIR
+      else process.env.ANTIGRAVITY_ACP_STATE_DIR = previous
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("the plugin does not register disabled or signed-out providers or route their RPCs to main", async () => {
+    const dir = tempDir()
+    const previous = process.env.ANTIGRAVITY_ACP_STATE_DIR
+    try {
+      process.env.ANTIGRAVITY_ACP_STATE_DIR = dir
+      writeAccounts([{ id: "work", name: "Work", createdAt: 1 }], process.env, false)
+      const ctx = makeCtx(new Map([["antigravity-acp:account:work:model-catalog:v2", {
+        models: [{ id: "cached", name: "Cached", defaultAcpModelId: "cached", variants: [] }], updatedAt: Date.now(),
+      }]]))
+      const providers: string[] = []
+      let rpc: any
+      const hook = () => Effect.void
+      ctx.options = {}
+      ctx.session.hook = hook
+      ctx.permission.hook = hook
+      ctx.aisdk = { hook }
+      ctx.event = { subscribe: () => Stream.empty }
+      ctx.provider = { transform: (edit: any) => Effect.sync(() => edit({
+        get: () => undefined, add: (entry: any) => providers.push(entry.info.id),
+      })) }
+      ctx.rpc = { register: (_contract: unknown, handlers: any) => Effect.sync(() => { rpc = handlers }) }
+      await Effect.runPromise(Effect.scoped(plugin.effect(ctx)))
+      expect(providers).toEqual([])
+      for (const providerID of [undefined, "antigravity-acp-work", "antigravity-acp-removed"]) {
+        await expect(Effect.runPromise(rpc.getState({ sessionID: "ses_check", providerID }))).rejects.toThrow(/unavailable/)
+      }
+    } finally {
+      if (previous === undefined) delete process.env.ANTIGRAVITY_ACP_STATE_DIR
+      else process.env.ANTIGRAVITY_ACP_STATE_DIR = previous
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("ACP negotiates session operations, accepts empty resume results and declines unattended permissions", async () => {
+    const dir = tempDir()
+    try {
+      fs.writeFileSync(path.join(dir, "acp"), `
+        const send = (value) => console.log(JSON.stringify({ jsonrpc: '2.0', ...value }))
+        const seen = []
+        require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+          const {id, params, method, result} = JSON.parse(line)
+          if (method === 'initialize') {
+            send({id, result: {protocolVersion: 1, agentCapabilities: {sessionCapabilities: {resume: {}}}}})
+          } else if (method === 'session/resume') {
+            send({id, result: {}})
+          } else if (method === 'session/new') {
+            send({id: 'check', method: 'session/request_permission', params: {options: [{kind:'allow_once',optionId:'allow'}]}})
+          } else if (id === 'check') {
+            send({id: 3, result: {seen, outcome: result.outcome}})
+          } else {
+            seen.push(method)
+            send({id, result: {}})
+          }
+        })
+      `)
+      const proc = new AcpProcess({ cwd: dir, binaryPath: Bun.which("node")! })
+      try {
+        await proc.initialize()
+        expect(await proc.resumeSession({ cwd: dir, sessionId: "saved" })).toEqual({ sessionId: "saved" })
+        await proc.closeSession("saved")
+        expect(await proc.newSession({ cwd: dir })).toEqual({ seen: [], outcome: { outcome: "cancelled" } })
+      } finally {
+        await proc.dispose()
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("an account's agy gets its folder flags and environment", async () => {
     const dir = tempDir()
     try {
       const out = path.join(dir, "out.txt")
-      const fake = path.join(dir, "agy")
-      fs.writeFileSync(fake, `#!/bin/sh\necho "$* | $GEMINI_HOME | $AGY_CLI_FORCE_FILE_TOKEN_STORAGE" > ${out}\nsleep 5\n`)
-      fs.chmodSync(fake, 0o755)
-      const proc = new AcpProcess({ cwd: dir, binaryPath: fake, accountHome: "/acct/work" })
+      fs.writeFileSync(path.join(dir, "acp"), `
+        const env = process.env
+        require('node:fs').writeFileSync('out.txt', ['acp ' + process.argv.slice(2).join(' '), env.GEMINI_HOME, env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE].join(' | '))
+        process.stdin.resume()
+      `)
+      const proc = new AcpProcess({ cwd: dir, binaryPath: Bun.which("node")!, accountHome: "/acct/work" })
       const deadline = Date.now() + 5000
       while (!fs.existsSync(out) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
       await proc.dispose()
@@ -181,6 +307,7 @@ describe("account bridges", () => {
         newSession: async () => ({ sessionId: id }),
         setModel: async () => {},
         setMode: async () => {},
+        closeSession: async () => {},
         notifyCancel: () => {},
         dispose: async () => {},
         prompt: async (sid: string) => {
@@ -201,7 +328,7 @@ describe("account bridges", () => {
           .createLanguageModel("gemini-4-neon")
           .doStream({
             prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-            headers: { "x-opencode-session-id": sid },
+            headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
           } as any)
           .then(({ stream }) => readAll(stream))
       const mainParts = await ask(main, "ses-a")
@@ -214,6 +341,24 @@ describe("account bridges", () => {
       expect(workParts.find((p) => p.type === "finish").providerMetadata).toEqual({ "antigravity-acp-work": { acp: true } })
       expect(work.getState("ses-b").account).toBe("Work")
       expect(main.getState("ses-a").account).toBe("Main")
+      const blocked = await ask(work, "ses-a")
+      expect(blocked.at(-1).finishReason.raw).toBe("foreign_history")
+      expect(homes).toHaveLength(2)
+      const raced = await Promise.all([ask(main, "ses-race"), ask(work, "ses-race")])
+      expect(raced.filter((parts) => parts.at(-1).finishReason.raw === "foreign_history")).toHaveLength(1)
+      expect(homes).toHaveLength(3)
+      await main.resetSession("ses-a")
+      const restarted = new SessionBridgeManager(ctx, "/tmp/w", {
+        account: { id: "work", name: "Work", home: "/acct/work" }, createProc: fakeProc("never"),
+      })
+      try {
+        await restarted.warmSession("ses-a")
+        expect(restarted.hasSession("ses-a")).toBe(false)
+        expect((await ask(restarted, "ses-a")).at(-1).finishReason.raw).toBe("foreign_history")
+        expect(homes).toHaveLength(3)
+      } finally {
+        await restarted.disposeAll()
+      }
     } finally {
       await Promise.all([main.disposeAll(), work.disposeAll()])
     }
@@ -231,6 +376,10 @@ describe("account bridges", () => {
     }
     // Any Antigravity account's reply is Antigravity's, not another model's.
     expect(hasNonAcpAssistantHistory([...main, fromWork] as any)).toBe(false)
+    expect(hasNonAcpAssistantHistory([...main, fromWork] as any, "antigravity-acp")).toBe(true)
+    expect(hasNonAcpAssistantHistory([...main, fromWork] as any, "antigravity-acp-work")).toBe(false)
+    const unmarked = { ...fromWork, content: [{ type: "text", text: "reply", providerOptions: { "antigravity-acp-work": {} } }] }
+    expect(hasNonAcpAssistantHistory([...main, unmarked] as any, "antigravity-acp-work")).toBe(true)
     expect(isLocalStatusMessage(localWork as any)).toBe(true)
 
     // OpenCode hands a reply's metadata only to its own provider: on another
@@ -248,7 +397,7 @@ describe("account bridges", () => {
           { role: "assistant", content: [{ type: "text", text: "reply from Work" }] },
           { role: "user", content: [{ type: "text", text: "next" }] },
         ],
-        headers: { "x-opencode-session-id": "ses-c" },
+        headers: { "x-opencode-session-id": "ses-c", "x-opencode-request-kind": "primary" },
       } as any)
       const text = (await readAll(stream)).filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
       expect(text).toBe(FOREIGN_HISTORY_MESSAGE)
@@ -273,10 +422,10 @@ describe("account bridges", () => {
     try {
       const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-        headers: { "x-opencode-session-id": "ses-d" },
+        headers: { "x-opencode-session-id": "ses-d", "x-opencode-request-kind": "primary" },
       } as any)
       const text = (await readAll(stream)).filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
-      expect(text).toContain('agy-accounts login "Spare"')
+      expect(text).toContain('oc-agy-acp login "Spare"')
       expect(bridge.getState("ses-d").lastError).toContain("not signed in")
     } finally {
       await bridge.disposeAll()
@@ -298,7 +447,7 @@ describe("account bridges", () => {
     try {
       // Before its list is read, an extra account offers nothing.
       expect(work.getModels()).toEqual([])
-      expect(main.getModels().length).toBeGreaterThan(0)
+      expect(main.getModels()).toEqual([])
       await Promise.all([main.refreshModels({ force: true }), work.refreshModels({ force: true })])
       expect(main.getModels().map((m) => m.id)).toEqual(["gemini-4-neon", "claude-opus-5-5"])
       expect(work.getModels().map((m) => m.id)).toEqual(["gemini-3.8-flash"])
@@ -311,7 +460,7 @@ describe("account bridges", () => {
       ])
       const fresh = new SessionBridgeManager(makeCtx(legacyStore), "/tmp/w")
       expect((await fresh.loadCachedModels()).stale).toBe(true)
-      expect(fresh.getModels().length).toBeGreaterThan(1)
+      expect(fresh.getModels()).toEqual([])
       await fresh.disposeAll()
       // After a restart each account reads its own saved list.
       resetSharedCatalogForTests()

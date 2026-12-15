@@ -1,6 +1,5 @@
-import { execFile } from "node:child_process"
+import childProcess from "node:child_process"
 import { mkdirSync } from "node:fs"
-import os from "node:os"
 import path from "node:path"
 import type { QuotaProviderUsageData, QuotaProviderWindow } from "@openchamber/sdk"
 // `~/.local/bin` and Homebrew are often missing from a service's PATH; this checks them too.
@@ -11,8 +10,8 @@ import {
   accountAgyEnv,
   accountHome,
   hasSavedLogin,
-  mainAccountEnabled,
-  readAccounts,
+  readRegistry,
+  stateDir,
   withoutAmbientCredentials,
 } from "../../src/accounts.ts"
 
@@ -43,11 +42,6 @@ export interface AgyQuotaOutput {
   readonly command?: { readonly name?: string; readonly data?: { readonly groups?: readonly AgyGroup[] } }
 }
 
-/** agy reads the same login as the plugin; API keys would switch it to another account. */
-function agyEnv(): NodeJS.ProcessEnv {
-  return withoutAmbientCredentials(process.env)
-}
-
 function windowSeconds(bucket: AgyBucket): number | null {
   const w = `${bucket.window ?? ""} ${bucket.id ?? ""}`.toLowerCase()
   if (w.includes("week") || w.includes("7d")) return WEEK
@@ -76,13 +70,17 @@ function toWindow(bucket: AgyBucket, seconds: number | null): QuotaProviderWindo
 
 /** One card per agy model group (Gemini, Claude & GPT), with its 5-hour and weekly windows. */
 export function toUsageData(output: AgyQuotaOutput): QuotaProviderUsageData {
-  const groups = output.command?.data?.groups ?? []
-  const models: Record<string, { windows: Record<string, QuotaProviderWindow> }> = {}
+  const groups = output?.command?.data?.groups ?? []
+  if (!Array.isArray(groups)) return failure("agy returned malformed quota groups.")
+  const models: Record<string, { windows: Record<string, QuotaProviderWindow> }> = Object.create(null)
   for (const group of groups) {
-    const name = group.name?.trim()
+    const name = typeof group?.name === "string" && group.name.trim()
     if (!name || !Array.isArray(group.buckets)) continue
-    const windows: Record<string, QuotaProviderWindow> = {}
+    const windows: Record<string, QuotaProviderWindow> = Object.create(null)
     for (const bucket of group.buckets) {
+      if (!bucket || typeof bucket !== "object" ||
+          (bucket.window !== undefined && typeof bucket.window !== "string") ||
+          (bucket.id !== undefined && typeof bucket.id !== "string")) continue
       const seconds = windowSeconds(bucket)
       windows[windowKey(bucket, seconds)] = toWindow(bucket, seconds)
     }
@@ -90,14 +88,14 @@ export function toUsageData(output: AgyQuotaOutput): QuotaProviderUsageData {
   }
   if (Object.keys(models).length === 0) {
     return failure(
-      output.response?.trim()
+      typeof output?.response === "string" && output.response.trim()
         ? `agy reported no quota groups: ${output.response.trim()}`
         : "agy reported no quota groups. Sign in with `agy` and try again.",
     )
   }
   // Top-level windows summarise the groups: for each window, the group
   // closest to its limit.
-  const windows: Record<string, QuotaProviderWindow> = {}
+  const windows: Record<string, QuotaProviderWindow> = Object.create(null)
   for (const model of Object.values(models)) {
     for (const [key, window] of Object.entries(model.windows)) {
       const current = windows[key]
@@ -116,16 +114,18 @@ export function failure(error: string): QuotaProviderUsageData {
  * With `home`, it reads that extra account's quota from its own folder.
  */
 export function runAgyQuota(
-  binary = resolveAgyBinary(),
+  binary?: string,
   cwd = defaultCwd(),
   home?: string,
+  env = process.env,
 ): Promise<QuotaProviderUsageData> {
-  return new Promise((resolve) => {
+  return new Promise<QuotaProviderUsageData>((resolve) => {
+    binary ??= resolveAgyBinary(env)
     const args = ["-p", "/quota", "--output-format", "json", ...(home ? accountAgyArgs(home) : [])]
-    const child = execFile(
+    const child = childProcess.execFile(
       binary,
       args,
-      { cwd, env: home ? accountAgyEnv(home, agyEnv()) : agyEnv(), timeout: AGY_TIMEOUT_MS, maxBuffer: 1_000_000 },
+      { cwd, env: home ? accountAgyEnv(home, env) : withoutAmbientCredentials(env), windowsHide: true, timeout: AGY_TIMEOUT_MS, maxBuffer: 1_000_000 },
       (error, stdout, stderr) => {
         if (error && (error as NodeJS.ErrnoException).code === "ENOENT") {
           resolve(failure(`agy was not found (${binary}). Install the Antigravity CLI or set AGY_BIN.`))
@@ -135,21 +135,25 @@ export function runAgyQuota(
         try {
           parsed = JSON.parse(stdout) as AgyQuotaOutput
         } catch {}
-        if (!parsed) {
-          const detail = (stderr || error?.message || stdout || "no output").trim().split("\n").slice(-3).join(" ")
+        if (error || !parsed) {
+          const detail = (stderr || error?.message || "invalid output").trim().split("\n").slice(-3).join(" ")
           resolve(failure(`agy /quota failed: ${detail}`))
           return
         }
-        if (parsed.status && parsed.status !== "SUCCESS") {
-          resolve(failure(`agy /quota answered ${parsed.status}: ${(parsed.response ?? "").trim()}`))
-          return
+        try {
+          if (parsed.status && parsed.status !== "SUCCESS") {
+            resolve(failure(`agy /quota answered ${parsed.status}: ${(parsed.response ?? "").trim()}`))
+          } else {
+            resolve(toUsageData(parsed))
+          }
+        } catch {
+          resolve(failure("agy returned malformed quota data."))
         }
-        resolve(toUsageData(parsed))
       },
     )
     // agy would wait for a sign-in code on a signed-out account.
     child.stdin?.end()
-  })
+  }).catch((err) => failure(err instanceof Error ? err.message : "Could not start agy."))
 }
 
 /** One account's quota as the section shows it. */
@@ -167,30 +171,35 @@ export interface AccountsQuota {
 
 /** The quota of every account; signed-out accounts say how to sign in instead of running agy. */
 export async function readAllQuotas(
-  binary = resolveAgyBinary(),
+  binary?: string,
   cwd = defaultCwd(),
   env: NodeJS.ProcessEnv = process.env,
+  onProgress?: (result: AccountsQuota) => void,
 ): Promise<AccountsQuota> {
   // One agy at a time: each run takes about 240 MB inside OpenChamber's memory limit.
-  const accounts: AccountQuota[] = []
-  if (mainAccountEnabled(env)) {
-    accounts.push({ id: MAIN_ACCOUNT_ID, name: "Main", data: await runAgyQuota(binary, cwd) })
-  }
-  for (const account of readAccounts(env)) {
-    const home = accountHome(account.id, env)
-    const data = hasSavedLogin(home)
-      ? await runAgyQuota(binary, cwd, home)
-      : failure(`Not signed in. Run: agy-accounts login "${account.name}"`)
-    accounts.push({ id: account.id, name: account.name, data })
+  const registry = readRegistry(env)
+  const accounts: AccountQuota[] = registry.accounts.map(({ id, name }) => ({ id, name, data: failure("Reading quota…") }))
+  if (registry.mainEnabled) accounts.unshift({ id: MAIN_ACCOUNT_ID, name: "Main", data: failure("Reading quota…") })
+  onProgress?.({ accounts })
+  for (const [index, { id, name }] of accounts.entries()) {
+    try {
+      const home = id === MAIN_ACCOUNT_ID ? undefined : accountHome(id, env)
+      const data = home && !hasSavedLogin(home)
+        ? failure(`Not signed in. Run: oc-agy-acp login "${name}"`)
+        : await runAgyQuota(binary, cwd, home, env)
+      accounts[index] = { id, name, data }
+    } catch {
+      accounts[index] = { id, name, data: failure("Could not read this account's folder.") }
+    }
   }
   return { accounts }
 }
 
 /** agy treats its working folder as a workspace; keep it out of real projects. */
 function defaultCwd(): string {
-  const dir = process.env.OPENCHAMBER_SERVICE_DATA_DIR || path.join(os.tmpdir(), "antigravity-quota")
+  const dir = process.env.OPENCHAMBER_SERVICE_DATA_DIR || path.join(stateDir(), "quota")
   try {
-    mkdirSync(dir, { recursive: true })
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
   } catch {}
   return dir
 }

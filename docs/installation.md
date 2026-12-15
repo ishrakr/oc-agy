@@ -6,7 +6,7 @@
 | :--- | :--- | :--- |
 | OpenCode (Desktop, CLI or server) | 2.3.2 or later | `opencode --version` |
 | Antigravity CLI (`agy`) | a current release | `agy --version` |
-| Node.js | 18 or later, only for the `agy-accounts` command | `node --version` |
+| Node.js | 18 or later, only for the `oc-agy-acp` command | `node --version` |
 
 Install the Antigravity CLI from [antigravity.google](https://antigravity.google). It installs to `~/.local/bin/agy` on macOS and Linux.
 
@@ -31,12 +31,19 @@ It prints a Google link; open it on any device, sign in, and paste the code back
 OpenCode Desktop started from a desktop menu often has no `~/.local/bin` or `/opt/homebrew/bin` in its `PATH`. The plugin looks in `PATH` and then in these places:
 
 - macOS and Linux: `~/.local/bin/agy`, `~/bin/agy`, `/opt/homebrew/bin/agy`, `/usr/local/bin/agy`, `/opt/Antigravity/bin/agy`, `/usr/bin/agy`
-- Windows: `%LOCALAPPDATA%\Programs\Antigravity\bin\agy.exe`, `%USERPROFILE%\.local\bin\agy.exe`
+- Windows: `%LOCALAPPDATA%\agy\bin\agy.exe` (the [official installer](https://antigravity.google/docs/getting-started/) default), `%LOCALAPPDATA%\Programs\Antigravity\bin\agy.exe`, `%USERPROFILE%\.local\bin\agy.exe`. Use the native executable; `.cmd` and `.bat` wrappers are not supported.
 
 If `agy` is elsewhere, set `AGY_BIN` in the environment OpenCode starts with:
 
 ```bash
-AGY_BIN=/path/to/agy
+export AGY_BIN=/path/to/agy
+```
+
+In PowerShell, set the path before launching OpenCode:
+
+```powershell
+$env:AGY_BIN = "$env:LOCALAPPDATA\agy\bin\agy.exe"
+& $env:AGY_BIN --version
 ```
 
 ## Install the plugin
@@ -86,7 +93,7 @@ opencode service restart
 
 ### From a local clone
 
-OpenCode loads plugins placed in `~/.config/opencode/plugins/`. Nothing needs building: the GUI bundle and the `agy-accounts` command are committed.
+OpenCode loads plugins placed in `~/.config/opencode/plugins/`. Nothing needs building: the GUI bundle and the `oc-agy-acp` command are committed.
 
 ```bash
 git clone https://github.com/ishrakr/opencode-antigravity-acp ~/.config/opencode/plugins/opencode-antigravity-acp
@@ -102,18 +109,18 @@ opencode service restart
 
 If the provider doesn't appear, see [Troubleshooting](./troubleshooting.md#no-antigravity-provider-in-the-model-picker).
 
-## The `agy-accounts` command
+## The `oc-agy-acp` command
 
-The plugin ships a small command for [extra accounts](./accounts.md). Run it in any of these ways:
+The plugin ships `oc-agy-acp` for [account management](./accounts.md). Run it in any of these ways:
 
 ```bash
 # Without installing anything
-npx --package=github:ishrakr/opencode-antigravity-acp agy-accounts list
+npx --package=github:ishrakr/opencode-antigravity-acp oc-agy-acp list
 
 # From a clone
-node /path/to/opencode-antigravity-acp/bin/agy-accounts.js list
+node /path/to/opencode-antigravity-acp/bin/oc-agy-acp.js list
 
-# Installed globally, then just: agy-accounts list
+# Installed globally, then just: oc-agy-acp list
 npm install -g github:ishrakr/opencode-antigravity-acp
 ```
 
@@ -142,4 +149,4 @@ opencode plugin remove github:ishrakr/opencode-antigravity-acp
 opencode service restart
 ```
 
-The plugin's own files live in `~/.local/state/opencode-antigravity-acp/` (extra accounts, their logins, PDF copies). Remove extra accounts first with `agy-accounts remove <name>`, or delete that folder. Your normal `agy` login in `~/.gemini` is `agy`'s own and is left alone.
+The plugin's own files live in `~/.local/state/opencode-antigravity-acp/` (extra accounts, their logins, PDF copies). Remove extra accounts first with `oc-agy-acp remove <name>`, or delete that folder. Your normal `agy` login in `~/.gemini` is `agy`'s own and is left alone.

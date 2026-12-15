@@ -27,7 +27,7 @@ Thanks for your interest in contributing!
    opencode service restart
    ```
 
-   Rebuild and commit the bundles when their sources change: `bun run build:gui` for `src/gui.tsx` (`dist/gui-experimental.cjs`), `bun run build:cli` for `src/cli.ts`, `src/accounts.ts` or what they import (`bin/agy-accounts.js`), and `bun run build` in `openchamber-quota/` for the quota extension (`service/main.js`, `status/main.js`). CI fails when any of them is out of date.
+   Rebuild and commit the bundles when their sources change: `bun run build:gui` for `src/gui.tsx` (`dist/gui-experimental.cjs`), `bun run build:cli` for `src/cli.ts`, `src/accounts.ts` or what they import (`bin/oc-agy-acp.js`), and `bun run build` in `openchamber-quota/` for the quota extension (`service/main.js`, `status/main.js`). CI fails when any of them is out of date.
 
 4. For the quota extension, run its checks too:
 
@@ -68,7 +68,7 @@ Pull requests **must** preserve these core invariants:
 
 Releases publish to npm automatically — no tokens, no 2FA prompts:
 
-1. Bump the version in `package.json` and `src/acp-client.ts` (`clientInfo.version`) so both match, rebuild `bin/agy-accounts.js` (`bun run build:cli`), and add a `CHANGELOG.md` entry. Bump `openchamber-quota/package.json` too when the extension changed.
+1. Bump the version in `package.json` and `src/acp-client.ts` (`clientInfo.version`) so both match, rebuild `bin/oc-agy-acp.js` (`bun run build:cli`), and add a `CHANGELOG.md` entry. Bump `openchamber-quota/package.json` too when the extension changed.
 2. Commit, then tag and push: `git tag vX.Y.Z && git push origin main vX.Y.Z` (the tag must equal `package.json` `version`, or CI fails loudly).
 3. The `publish` workflow runs `typecheck` + `test` + `build:gui` + `build:cli` and checks the committed bundles, then `npm publish --provenance` via OIDC trusted publishing.
 

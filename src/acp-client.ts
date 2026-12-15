@@ -28,25 +28,33 @@ function isExecutableFile(filePath: string): boolean {
   }
 }
 
-export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.AGY_BIN?.trim()
-  if (override) return override
-
-  const candidates = process.platform === "win32" ? ["agy.exe", "agy.cmd", "agy"] : ["agy"]
-  const pathDirs = (env.PATH ?? "").split(path.delimiter).filter(Boolean)
-  for (const dir of pathDirs) {
-    for (const name of candidates) {
-      const candidate = path.join(dir, name)
-      if (isExecutableFile(candidate)) return candidate
+export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  const windows = platform === "win32"
+  const unquote = (value: string) => windows ? value.replace(/^"(.*)"$/, "$1") : value
+  const override = unquote(env.AGY_BIN?.trim() ?? "")
+  if (override) {
+    if (windows && /\.(cmd|bat)$/i.test(override)) {
+      throw new Error("Set AGY_BIN to the native agy.exe, not a batch script.")
     }
+    return override.includes(path.sep) || override.includes("/") ? path.resolve(override) : override
   }
 
-  const home = env.HOME || env.USERPROFILE || os.homedir()
+  const searchPath = env.PATH ?? (windows ? env.Path : undefined) ?? ""
+  for (const dir of searchPath.split(windows ? ";" : ":").map(unquote)) {
+    if (!dir) continue
+    const candidate = path.resolve(dir, windows ? "agy.exe" : "agy")
+    if (isExecutableFile(candidate)) return candidate
+  }
+
+  const home = (windows && env.USERPROFILE) || env.HOME || os.homedir()
   const fallbackPaths =
-    process.platform === "win32"
+    windows
       ? [
           ...(env.LOCALAPPDATA
-            ? [path.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe")]
+            ? [
+                path.join(env.LOCALAPPDATA, "agy", "bin", "agy.exe"),
+                path.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe"),
+              ]
             : []),
           ...(home ? [path.join(home, ".local", "bin", "agy.exe")] : []),
         ]
@@ -61,9 +69,11 @@ export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env): string {
         ]
 
   for (const candidate of fallbackPaths) {
-    if (isExecutableFile(candidate)) return candidate
+    if (isExecutableFile(candidate)) return path.resolve(candidate)
   }
 
+  // A bare Windows command also searches the child workspace before PATH.
+  if (windows) throw new AgyNotFoundError("agy.exe")
   return "agy"
 }
 
@@ -285,10 +295,6 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
   const baseList: Array<{ value: string; name: string }> = Array.isArray(modelOpt?.options)
     ? modelOpt.options.map((o: any) => ({ value: String(o.value), name: String(o.name ?? o.value) }))
     : []
-
-  if (baseList.length === 0 && availableModels.length === 0) {
-    return FALLBACK_MODELS
-  }
 
   if (baseList.length === 0) {
     return availableModels.map((m) => ({
@@ -564,6 +570,9 @@ export class AcpProcess {
   private closed = false
   private exitNotified = false
   private binary: string
+  private canResume = false
+  private canClose = false
+  private promptCapabilities: { image?: boolean; embeddedContext?: boolean } = {}
   readonly auth: AcpAuthConfig
 
   constructor(private readonly options: AcpProcessOptions) {
@@ -579,15 +588,14 @@ export class AcpProcess {
     this.proc = spawn(binary, args, {
       cwd: options.cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      env: options.accountHome
-        ? accountAgyEnv(options.accountHome, buildAgySpawnEnv(this.auth))
-        : buildAgySpawnEnv(this.auth),
+      env: options.accountHome ? accountAgyEnv(options.accountHome) : buildAgySpawnEnv(this.auth),
+      windowsHide: true,
       detached: process.platform !== "win32",
     })
 
     this.proc.stdin.on("error", (err) => {
-      this.closed = true
       this.failAllPending(err)
+      this.killImmediate()
     })
 
     this.proc.stdout.on("error", () => {})
@@ -678,15 +686,18 @@ export class AcpProcess {
       return
     }
     if (process.platform === "win32") {
-      if (sig === "SIGKILL") {
-        try {
-          execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {})
-          return
-        } catch {}
-      }
+      // Terminate the tree while the parent still exists: Windows SIGTERM
+      // kills just the parent and makes a later taskkill /T ineffective.
       try {
-        this.proc.kill(sig)
-      } catch {}
+        const taskkill = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe")
+        execFile(taskkill, ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 1200 }, (error) => {
+          if (error && this.proc.exitCode === null && this.proc.signalCode === null) {
+            try { this.proc.kill(sig) } catch {}
+          }
+        })
+      } catch {
+        try { this.proc.kill(sig) } catch {}
+      }
       return
     }
     try {
@@ -725,14 +736,15 @@ export class AcpProcess {
       return
     }
 
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) return
     // Response to an outbound request
-    if (msg.id !== undefined && msg.method === undefined) {
-      const entry = this.pending.get(Number(msg.id))
+    if (typeof msg.id === "number" && msg.method === undefined) {
+      const entry = this.pending.get(msg.id)
       if (!entry) {
         return
       }
       if (entry.timer) clearTimeout(entry.timer)
-      this.pending.delete(Number(msg.id))
+      this.pending.delete(msg.id)
       if (msg.error) {
         const err = new Error(
           typeof msg.error.message === "string"
@@ -764,7 +776,7 @@ export class AcpProcess {
       try {
         const outcome: AcpPermissionOutcome = this.options.onPermissionRequest
           ? await this.options.onPermissionRequest(params as AcpPermissionRequestParams)
-          : await this.fallbackAutoSelect(params)
+          : { outcome: "cancelled" }
         this.write({ jsonrpc: "2.0", id, result: { outcome } })
       } catch {
         this.write({
@@ -796,18 +808,6 @@ export class AcpProcess {
     })
   }
 
-  private async fallbackAutoSelect(params: AcpPermissionRequestParams): Promise<AcpPermissionOutcome> {
-    const opts = params?.options ?? []
-    const allow = opts.find((o) => {
-      const kind = (o.kind ?? "").toLowerCase()
-      const optionId = (o.optionId ?? "").toLowerCase()
-      return kind.includes("allow") || optionId.includes("allow") || optionId.includes("approve")
-    })
-    if (allow) return { outcome: "selected", optionId: allow.optionId }
-    if (opts[0]) return { outcome: "selected", optionId: opts[0].optionId }
-    return { outcome: "cancelled" }
-  }
-
   private write(payload: unknown): boolean {
     if (
       this.closed ||
@@ -819,11 +819,12 @@ export class AcpProcess {
       return false
     }
     try {
-      let ok = true
       this.proc.stdin.write(`${JSON.stringify(payload)}\n`, (err) => {
-        if (err) ok = false
+        if (!err) return
+        this.failAllPending(err)
+        this.killImmediate()
       })
-      return ok
+      return true
     } catch {
       return false
     }
@@ -861,18 +862,26 @@ export class AcpProcess {
     this.write({ jsonrpc: "2.0", method, params })
   }
 
-  initialize(): Promise<any> {
-    return this.request(
+  async initialize(): Promise<any> {
+    const result = await this.request(
       "initialize",
       {
         protocolVersion: 1,
         // Form elicitation makes agy send `ask_question` as `elicitation/create`,
         // which supports multiple questions, multi-select and typed answers.
         clientCapabilities: { elicitation: { form: {} } },
-        clientInfo: { name: "acp-bridge", version: "0.7.1" },
+        clientInfo: { name: "acp-bridge", version: "0.7.2" },
       },
       15_000,
     )
+    if (result?.protocolVersion !== 1) {
+      throw new Error(`Unsupported Antigravity ACP version: ${result?.protocolVersion ?? "missing"}. Expected version 1.`)
+    }
+    const capabilities = result.agentCapabilities
+    this.canResume = Boolean(capabilities?.sessionCapabilities?.resume)
+    this.canClose = Boolean(capabilities?.sessionCapabilities?.close)
+    this.promptCapabilities = capabilities?.promptCapabilities ?? {}
+    return result
   }
 
   // No MCP servers: Antigravity uses its own, as with T3 Code.
@@ -880,12 +889,16 @@ export class AcpProcess {
     return this.request("session/new", { cwd: params.cwd, mcpServers: [] }, 30_000)
   }
 
-  resumeSession(params: { readonly sessionId: string; readonly cwd: string }): Promise<any> {
-    return this.request(
+  async resumeSession(params: { readonly sessionId: string; readonly cwd: string }): Promise<any> {
+    if (!this.canResume) return undefined
+    const result = await this.request(
       "session/resume",
       { sessionId: params.sessionId, cwd: params.cwd, mcpServers: [] },
       20_000,
     )
+    // A successful ACP v1 resume may be just {}. It resumes the requested
+    // ID; it does not mint a new ID like session/new does.
+    return { ...result, sessionId: params.sessionId }
   }
 
   setModel(sessionId: string, modelId: string): Promise<any> {
@@ -912,7 +925,6 @@ export class AcpProcess {
       return await this.request("authenticate", payload, 10_000)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      if (/Method not found|Unsupported client method|-32601/.test(msg)) return undefined
       if (/already (authenticated|logged in|signed in)/i.test(msg)) return undefined
       throw err
     }
@@ -920,7 +932,16 @@ export class AcpProcess {
 
   /** A turn runs until agy finishes it; Stop cancels it with `session/cancel`. */
   prompt(sessionId: string, prompt: readonly AcpContentBlock[]): Promise<AcpPromptResult> {
-    return this.request("session/prompt", { sessionId, prompt }, 0)
+    const supported = prompt.map((block) => {
+      if (block.type === "resource" && !this.promptCapabilities.embeddedContext) {
+        return { type: "text", text: `[${block.resource.uri}]\n${block.resource.text}` }
+      }
+      if (block.type === "image" && !this.promptCapabilities.image) {
+        return { type: "text", text: `[Attached image: ${block.mimeType}; this agent does not accept images]` }
+      }
+      return block
+    })
+    return this.request("session/prompt", { sessionId, prompt: supported }, 0)
   }
 
   notifyCancel(sessionId: string): void {
@@ -954,6 +975,7 @@ export class AcpProcess {
   }
 
   closeSession(sessionId: string): Promise<any> {
+    if (!this.canClose) return Promise.resolve(undefined)
     return this.request("session/close", { sessionId }, 5_000).catch(() => undefined)
   }
 
@@ -967,9 +989,9 @@ export class AcpProcess {
     if (this.closed) return
     this.closed = true
     this.failAllPending(new Error("AcpProcess disposed"))
-    try {
-      this.proc.stdin.end()
-    } catch {}
+    if (process.platform !== "win32") {
+      try { this.proc.stdin.end() } catch {}
+    }
     this.signalProcess("SIGTERM")
     await new Promise<void>((resolve) => {
       let settled = false

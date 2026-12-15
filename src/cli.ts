@@ -1,4 +1,4 @@
-// `agy-accounts`: add and sign in extra Antigravity accounts for the OpenCode
+// `oc-agy-acp`: add and sign in extra Antigravity accounts for the OpenCode
 // plugin. Each account gets its own private folder and its own Google sign-in;
 // OpenCode shows it as its own provider, such as "Antigravity (Work)".
 import { spawn } from "node:child_process"
@@ -7,7 +7,6 @@ import readline from "node:readline/promises"
 import { resolveAgyBinary } from "./acp-client.js"
 import {
   accountAgyArgs,
-  mainAccountEnabled,
   accountAgyEnv,
   accountHome,
   accountProviderID,
@@ -15,7 +14,7 @@ import {
   hasSavedLogin,
   newAccountId,
   prepareAccountHome,
-  readAccounts,
+  readRegistry,
   registryPath,
   savedLoginFiles,
   validateAccountName,
@@ -23,12 +22,12 @@ import {
   type AntigravityAccount,
 } from "./accounts.js"
 
-const USAGE = `Usage: agy-accounts <command>
+const USAGE = `Usage: oc-agy-acp <command>
 
   list                   Accounts, their OpenCode provider and whether they are signed in
   main on|off            Offer or stop offering your normal agy login ("Antigravity (ACP)")
   add <name>             Add an account, such as "Work", and sign it in
-  login <name>           Sign the account in again (or into another Google account)
+  login <name>           Sign the same account in again; use add for a different login
   logout <name>          Delete the account's saved Google login
   rename <name> <new>    Change the name OpenCode shows
   remove <name> [--yes]  Remove the account and delete its folder
@@ -45,7 +44,7 @@ function need(accounts: readonly AntigravityAccount[], query: string | undefined
   const account = findAccount(accounts, query)
   if (!account) {
     const names = accounts.map((a) => `"${a.name}"`).join(", ")
-    throw new CliError(`No account "${query}". ${names ? `Accounts: ${names}.` : "Add one with: agy-accounts add <name>"}`)
+    throw new CliError(`No account "${query}". ${names ? `Accounts: ${names}.` : "Add one with: oc-agy-acp add <name>"}`)
   }
   return account
 }
@@ -82,7 +81,10 @@ async function main(argv: readonly string[]): Promise<number> {
   const [command, ...rest] = argv
   const flags = new Set(rest.filter((a) => a.startsWith("--")))
   const args = rest.filter((a) => !a.startsWith("--"))
-  const accounts = readAccounts()
+  const registry = readRegistry()
+  const { accounts, mainEnabled, retired } = registry
+  const save = (next: readonly AntigravityAccount[], enabled = mainEnabled) =>
+    writeAccounts(next, process.env, enabled, registry)
 
   switch (command) {
     case "list":
@@ -93,7 +95,7 @@ async function main(argv: readonly string[]): Promise<number> {
         [
           "Main",
           "antigravity-acp",
-          mainAccountEnabled() ? "your normal agy login (~/.gemini)" : "off (agy-accounts main on)",
+          mainEnabled ? "your normal agy login (~/.gemini)" : "off (oc-agy-acp main on)",
         ],
         ...accounts.map((a) => [
           a.name,
@@ -103,13 +105,13 @@ async function main(argv: readonly string[]): Promise<number> {
       ]
       const widths = [0, 1].map((i) => Math.max(...rows.map((r) => r[i].length)))
       for (const r of rows) console.log(`${r[0].padEnd(widths[0])}  ${r[1].padEnd(widths[1])}  ${r[2]}`)
-      if (accounts.length === 0) console.log("\nNo extra accounts yet. Add one with: agy-accounts add <name>")
+      if (accounts.length === 0) console.log("\nNo extra accounts yet. Add one with: oc-agy-acp add <name>")
       return 0
     }
     case "main": {
       const value = args[0]
-      if (value !== "on" && value !== "off") throw new CliError("Usage: agy-accounts main on|off")
-      writeAccounts(accounts, process.env, value === "on")
+      if (value !== "on" && value !== "off") throw new CliError("Usage: oc-agy-acp main on|off")
+      save(accounts, value === "on")
       console.log(
         value === "on"
           ? 'OpenCode offers your normal agy login again as "Antigravity (ACP)". Restart OpenCode.'
@@ -121,18 +123,17 @@ async function main(argv: readonly string[]): Promise<number> {
       const name = validateAccountName(args.join(" "))
       if (findAccount(accounts, name)) throw new CliError(`An account named "${name}" already exists.`)
       const account: AntigravityAccount = {
-        id: newAccountId(name, accounts.map((a) => a.id)),
+        id: newAccountId(name, [...retired, ...accounts.map((a) => a.id)]),
         name,
         createdAt: Date.now(),
       }
-      prepareAccountHome(account.id)
-      writeAccounts([...accounts, account])
+      save([...accounts, account])
       console.log(`Added "${name}" as the OpenCode provider "Antigravity (${name})" (${accountProviderID(account.id)}).`)
       const ok = await runLogin(account)
       console.log(
         ok
           ? `\n"${name}" is signed in. Restart OpenCode, then pick a model under "Antigravity (${name})".`
-          : `\n"${name}" is not signed in yet. Run: agy-accounts login "${name}"`,
+          : `\n"${name}" is not signed in yet. Run: oc-agy-acp login "${name}"`,
       )
       return ok ? 0 : 1
     }
@@ -151,12 +152,12 @@ async function main(argv: readonly string[]): Promise<number> {
       return 0
     }
     case "rename": {
-      if (args.length !== 2) throw new CliError('Usage: agy-accounts rename <name> <new name> (quote names with spaces)')
+      if (args.length !== 2) throw new CliError('Usage: oc-agy-acp rename <name> <new name> (quote names with spaces)')
       const account = need(accounts, args[0])
       const name = validateAccountName(args[1])
       const clash = findAccount(accounts, name)
       if (clash && clash.id !== account.id) throw new CliError(`An account named "${name}" already exists.`)
-      writeAccounts(accounts.map((a) => (a.id === account.id ? { ...a, name } : a)))
+      save(accounts.map((a) => (a.id === account.id ? { ...a, name } : a)))
       console.log(`Renamed "${account.name}" to "${name}". Its provider stays ${accountProviderID(account.id)}; restart OpenCode to see the new name.`)
       return 0
     }
@@ -173,7 +174,7 @@ async function main(argv: readonly string[]): Promise<number> {
           return 1
         }
       }
-      writeAccounts(accounts.filter((a) => a.id !== account.id))
+      save(accounts.filter((a) => a.id !== account.id))
       fs.rmSync(accountHome(account.id), { recursive: true, force: true })
       console.log(`Removed "${account.name}". Restart OpenCode; sessions that used it stay readable but can't continue.`)
       return 0

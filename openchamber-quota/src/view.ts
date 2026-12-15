@@ -132,8 +132,7 @@ function toAccountView(account: AccountQuota, target: SessionTarget | null): Acc
 
 /** Every account in the order added, your normal login first. */
 export function toAccountViews(quota: AccountsQuota, target: SessionTarget | null = null): AccountView[] {
-  const views = quota.accounts.map((account) => toAccountView(account, target))
-  return views
+  return quota.accounts.map((account) => toAccountView(account, target))
 }
 
 /** "7:03 PM" today, "Mon 2:03 PM" within a week, "Dec 3" after that. */

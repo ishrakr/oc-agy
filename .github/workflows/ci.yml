@@ -8,24 +8,38 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - run: bun install --frozen-lockfile
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run typecheck
       - run: bun run test
       - run: bun run build:gui
       - run: bun run build:cli
+      - run: node bin/oc-agy-acp.js list
       - name: Committed bundles are up to date
-        run: git diff --exit-code -- dist/gui-experimental.cjs bin/agy-accounts.js
+        if: runner.os == 'Linux'
+        run: git diff --exit-code -- dist/gui-experimental.cjs bin/oc-agy-acp.js
       - name: OpenChamber quota extension
         working-directory: openchamber-quota
+        shell: bash
         run: |
-          bun install --frozen-lockfile
-          bun x tsc --noEmit
+          bun install --frozen-lockfile --ignore-scripts
+          bun run typecheck
           bun run test
           bun run build
+      - name: Committed extension bundles are up to date
+        if: runner.os == 'Linux'
+        working-directory: openchamber-quota
+        run: |
           git diff --exit-code -- service/main.js status/main.js

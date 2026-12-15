@@ -3,8 +3,8 @@
 ## No Antigravity provider in the model picker
 
 1. **Is the plugin loaded?** `opencode plugin list` should list it. Restart OpenCode after installing (`opencode service restart`; `Ctrl+R` in Desktop).
-2. **Is `agy` signed in?** Run `agy` in a terminal. For extra accounts, `agy-accounts list` should say `signed in`.
-3. **Is the main account turned off?** `agy-accounts list` shows `off` next to Main. Turn it on with `agy-accounts main on` and restart OpenCode.
+2. **Is `agy` signed in?** Run `agy` in a terminal. For extra accounts, `oc-agy-acp list` should say `signed in`.
+3. **Is the main account turned off?** `oc-agy-acp list` shows `off` next to Main. Turn it on with `oc-agy-acp main on` and restart OpenCode.
 4. **Has the model list been read?** A provider appears only once its models are known. The first read runs in the background after OpenCode starts; wait a few seconds and reopen the picker. If it still doesn't appear, restart OpenCode.
 5. **Can OpenCode find `agy`?** See the next section.
 
@@ -27,7 +27,7 @@ This is on purpose: the plugin never silently uses another method.
 Run the command from the message in a terminal:
 
 ```bash
-agy-accounts login "X"
+oc-agy-acp login "X"
 ```
 
 Then send your message again. If the account's models are missing from the picker, restart OpenCode so it reads them.

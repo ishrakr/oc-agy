@@ -23,13 +23,13 @@ jobs:
           # npm OIDC trusted publishing, so there is no long-lived token and
           # no 2FA prompt. The repo must be registered as a trusted publisher
           # in the npm package settings (one-time manual step).
-      - run: bun install --frozen-lockfile
+      - run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run typecheck
       - run: bun run test
       - run: bun run build:gui
       - run: bun run build:cli
       - name: Committed bundles are up to date
-        run: git diff --exit-code -- dist/gui-experimental.cjs bin/agy-accounts.js
+        run: git diff --exit-code -- dist/gui-experimental.cjs bin/oc-agy-acp.js
       - name: Tag must match package.json version
         run: |
           TAG="${GITHUB_REF_NAME#v}"

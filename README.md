@@ -5,8 +5,6 @@
 
 Use **Google Antigravity** as the agent inside **OpenCode** (Desktop, CLI and OpenChamber), the way T3 Code and Zed run it: OpenCode starts Google's official `agy acp` server and shows its replies, tool calls, diffs and questions. Antigravity owns the conversation, its tools and its sign-in.
 
-![Antigravity ACP running Gemini 4 Hydrogen in OpenCode Desktop](./assets/screenshot.jpg)
-
 ## Features
 
 - **Antigravity as the agent.** `agy` runs its own tools, rules, skills and MCP servers, exactly as in the terminal. OpenCode is the UI.
@@ -40,8 +38,10 @@ Use **Google Antigravity** as the agent inside **OpenCode** (Desktop, CLI and Op
 To add another Google account:
 
 ```bash
-npx --package=github:ishrakr/opencode-antigravity-acp agy-accounts add "Work"
+npx --package=github:ishrakr/opencode-antigravity-acp oc-agy-acp add "Work"
 ```
+
+![Terminal output for oc-agy-acp list and help with example accounts](./assets/oc-agy-acp.png)
 
 ## Documentation
 
@@ -49,7 +49,7 @@ npx --package=github:ishrakr/opencode-antigravity-acp agy-accounts add "Work"
 | :--- | :--- |
 | [Installation](./docs/installation.md) | Requirements, install methods, updating and uninstalling |
 | [Sign-in methods](./docs/sign-in.md) | Google account, Enterprise, API key, Agent Platform; plugin options and environment variables |
-| [Multiple accounts](./docs/accounts.md) | `agy-accounts`: adding, signing in, turning the main login off, where files live |
+| [Multiple accounts](./docs/accounts.md) | `oc-agy-acp`: adding, signing in, turning the main login off, where files live |
 | [Using it](./docs/usage.md) | Models and efforts, the ACP pill, approval modes, slash commands, attachments, rewinds, compaction |
 | [OpenChamber quota](./openchamber-quota/README.md) | The Antigravity section in OpenChamber's Work Status |
 | [How it works](./docs/how-it-works.md) | The ACP design, what is and isn't sent to `agy`, safeguards, Google's Terms |
@@ -69,7 +69,7 @@ bun install
 bun run typecheck
 bun test
 bun run build:gui   # dist/gui-experimental.cjs (committed)
-bun run build:cli   # bin/agy-accounts.js (committed)
+bun run build:cli   # bin/oc-agy-acp.js (committed)
 ```
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) for the rules every change must keep, and [SECURITY.md](./SECURITY.md) for the security model and how to report a vulnerability.

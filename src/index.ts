@@ -5,14 +5,13 @@ import {
   MAIN_PROVIDER_ID,
   accountProviderID,
   hasSavedLogin,
-  mainAccountEnabled,
+  readRegistry,
   prepareAccountHome,
-  readAccounts,
 } from "./accounts.js"
 import { AUTO_COMPACTION_SUMMARY, CompactionRequests } from "./compaction.js"
 import { sanitizeForAcpModel, sanitizeForNonAcpModel } from "./history-sanitizer.js"
-import { AcpRpc } from "./rpc.js"
-import { ACP_CONTEXT_WINDOW, ANTIGRAVITY_WARNING_METADATA_KEY, SessionBridgeManager } from "./session-bridge.js"
+import { AcpRpc, isAcpSessionID } from "./rpc.js"
+import { ACP_CONTEXT_WINDOW, ANTIGRAVITY_WARNING_METADATA_KEY, deleteSessionData, SessionBridgeManager } from "./session-bridge.js"
 
 function buildModelEntries(
   models: readonly AcpDiscoveredModel[],
@@ -52,6 +51,11 @@ function buildModelEntries(
   }))
 }
 
+function requireAcpSessionID(sessionID: unknown): string {
+  if (!isAcpSessionID(sessionID)) throw new Error("Invalid OpenCode session ID.")
+  return sessionID
+}
+
 function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
   for (const msg of messages) {
     if (msg?.role !== "user" || !Array.isArray(msg.content)) continue
@@ -74,22 +78,26 @@ export default Plugin.define({
       const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
       // An invalid sign-in setting stops the plugin from loading instead of
       // silently using a different method.
-      const auth = yield* Effect.try(() => resolveAcpAuthConfig(ctx.options))
+      const { accounts, mainEnabled, retired } = yield* Effect.try(() => readRegistry())
+      const accountIds = ["main", ...accounts.map((a) => a.id), ...retired]
       const reloadProviders = () => {
         Effect.runFork(ctx.provider.reload().pipe(Effect.catch(() => Effect.void)))
       }
       // Your normal agy login, then one provider per extra account (as in
       // T3 Code). A session uses the account whose model it picked; nothing
       // switches accounts on its own. Accounts load when OpenCode starts.
-      const bridge = new SessionBridgeManager(ctx, ctx.location.directory, {
-        auth,
-        onCatalogChanged: reloadProviders,
-      })
-      const bridges = new Map<string, SessionBridgeManager>([[MAIN_PROVIDER_ID, bridge]])
-      for (const account of readAccounts()) {
+      const bridges = new Map<string, SessionBridgeManager>()
+      if (mainEnabled) {
+        const auth = yield* Effect.try(() => resolveAcpAuthConfig(ctx.options))
+        bridges.set(MAIN_PROVIDER_ID, new SessionBridgeManager(ctx, ctx.location.directory, {
+          auth, accountIds, onCatalogChanged: reloadProviders,
+        }))
+      }
+      for (const account of accounts) {
         let home: string
         try {
           home = prepareAccountHome(account.id)
+          if (!hasSavedLogin(home)) continue
         } catch {
           continue
         }
@@ -98,6 +106,7 @@ export default Plugin.define({
           new SessionBridgeManager(ctx, ctx.location.directory, {
             // Extra accounts always sign in with their own Google login.
             auth: { method: "oauth-personal" },
+            accountIds,
             account: { id: account.id, name: account.name, home },
             onCatalogChanged: reloadProviders,
           }),
@@ -105,9 +114,11 @@ export default Plugin.define({
       }
       const bridgeFor = (providerID: unknown): SessionBridgeManager | undefined =>
         typeof providerID === "string" ? bridges.get(providerID) : undefined
-      const bridgeForRpc = (providerID: unknown): SessionBridgeManager =>
-        providerID === undefined ? bridge : (bridgeFor(providerID) ?? bridge)
-      const accountNames = new Map(readAccounts().map((a) => [accountProviderID(a.id), a.name]))
+      const bridgeForRpc = (providerID: unknown = MAIN_PROVIDER_ID): SessionBridgeManager => {
+        const target = bridgeFor(providerID)
+        if (!target) throw new Error("Antigravity account is disabled, signed out or unavailable.")
+        return target
+      }
       const compactions = new CompactionRequests()
 
       yield* Effect.addFinalizer(() =>
@@ -119,22 +130,19 @@ export default Plugin.define({
       const staleBridges: SessionBridgeManager[] = []
       for (const b of bridges.values()) {
         const { stale } = yield* Effect.promise(() => b.loadCachedModels())
-        // A signed-out account would only fail to start agy.
-        const usable = b.account.home ? hasSavedLogin(b.account.home) : mainAccountEnabled()
-        if (stale && usable) staleBridges.push(b)
+        if (stale) staleBridges.push(b)
       }
 
-      // Turned off with `agy-accounts main off`: the main provider is not
-      // offered and never starts agy; its hooks stay so RPCs keep a target.
-      const mainEnabled = mainAccountEnabled()
       yield* ctx.provider.transform((editor) => {
+        for (const id of accountIds) {
+          const providerID = accountProviderID(id) as any
+          if (editor.get(providerID)) editor.remove(providerID)
+        }
         for (const [providerID, b] of bridges) {
-          if (editor.get(providerID as any)) editor.remove(providerID as any)
-          if (providerID === MAIN_PROVIDER_ID && !mainEnabled) continue
           // An account whose models are not known yet (not signed in, or
           // still being read) stays out of the picker.
           if (b.getModels().length === 0) continue
-          const name = accountNames.get(providerID)
+          const name = b.account.home ? b.account.name : undefined
           editor.add({
             info: {
               id: providerID as any,
@@ -261,7 +269,7 @@ export default Plugin.define({
       yield* ctx.rpc.register(AcpRpc, {
         getState: (input) => {
           const { sessionID, providerID } = input as { sessionID: string; providerID?: string }
-          return Effect.sync(() => bridgeForRpc(providerID).getState(sessionID))
+          return Effect.sync(() => bridgeForRpc(providerID).getState(requireAcpSessionID(sessionID)))
         },
         setMode: (input) => {
           const { sessionID, mode, providerID } = input as {
@@ -269,15 +277,17 @@ export default Plugin.define({
             providerID?: string
             mode: "auto" | "accept-edits" | "default" | "plan"
           }
-          return Effect.promise(() => bridgeForRpc(providerID).setMode(sessionID, mode))
+          return Effect.promise(() => bridgeForRpc(providerID).setMode(requireAcpSessionID(sessionID), mode))
         },
         resetSession: (input) => {
           const { sessionID, providerID } = input as { sessionID: string; providerID?: string }
-          return Effect.promise(() => bridgeForRpc(providerID).resetSession(sessionID))
+          return Effect.promise(() => bridgeForRpc(providerID).resetSession(requireAcpSessionID(sessionID)))
         },
         warmSession: (input) => {
           const { sessionID, providerID } = input as { sessionID?: string; providerID?: string }
-          return Effect.promise(() => bridgeForRpc(providerID).warmSession(sessionID))
+          return Effect.promise(() => bridgeForRpc(providerID).warmSession(
+            sessionID === undefined || sessionID === "" ? undefined : requireAcpSessionID(sessionID),
+          ))
         },
         reloadModels: (input) =>
           Effect.gen(function* () {
@@ -297,11 +307,13 @@ export default Plugin.define({
 
       // Why a compaction runs: OpenCode says so only in this event.
       yield* Effect.forkScoped(
-        ctx.event.subscribe({ types: ["session.compaction.started"] }).pipe(
+        ctx.event.subscribe({ types: ["session.compaction.started", "session.compaction.ended", "session.compaction.failed"] }).pipe(
           Stream.runForEach((evt: any) =>
             Effect.sync(() => {
               const sid = evt?.data?.sessionID
-              if (typeof sid === "string" && sid) compactions.note(sid, evt.data.reason)
+              if (typeof sid !== "string" || !sid) return
+              if (evt.type === "session.compaction.started") compactions.note(sid, evt.data.reason)
+              else compactions.end(sid)
             }),
           ),
           Effect.catch(() => Effect.void),
@@ -318,14 +330,14 @@ export default Plugin.define({
             Stream.runForEach((evt: any) => {
               const sid = evt?.data?.sessionID
               if (typeof sid !== "string" || sid.length === 0) return Effect.void
+              if (evt.type === "session.deleted") {
+                return Effect.promise(() => deleteSessionData(ctx, sid, accountIds, bridges))
+                  .pipe(Effect.catchCause(() => Effect.logWarning("Could not clean up Antigravity session data")))
+              }
               const owners = [...bridges.values()].filter((b) => b.hasSession(sid))
               if (owners.length === 0) return Effect.void
               return Effect.promise(async () => {
                 for (const b of owners) {
-                  if (evt.type === "session.deleted") {
-                    await b.deleteSession(sid)
-                    continue
-                  }
                   await b.handleInterrupt(
                     sid,
                     evt.type === "session.execution.interrupted"
@@ -341,9 +353,7 @@ export default Plugin.define({
 
       yield* Effect.logInfo("Antigravity ACP plugin loaded", {
         directory: ctx.location.directory,
-        models: bridge.getModels().length,
-        authMethod: auth.method,
-        accounts: bridges.size - 1,
+        accounts: bridges.size,
       })
     }).pipe(Effect.orDie),
 })

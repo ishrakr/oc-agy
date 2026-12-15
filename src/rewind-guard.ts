@@ -21,6 +21,8 @@ export interface DeliveredTurns {
    * sent. Missing in records saved before 0.6.3, which then skip one check.
    */
   readonly checkpoint?: string
+  /** Older records did not hash file contents. */
+  readonly filesHashed?: boolean
 }
 
 /**
@@ -46,7 +48,11 @@ function userMessageHash(msg: LanguageModelV3Prompt[number]): string {
   const h = createHash("sha256")
   for (const part of msg.content as any[]) {
     if (part?.type === "text") h.update(`t:${String(part.text)}\n`)
-    else if (part?.type === "file") h.update(`f:${String(part.filename ?? "")}:${String(part.mediaType ?? "")}\n`)
+    else if (part?.type === "file") {
+      h.update(`f:${String(part.filename ?? "")}:${String(part.mediaType ?? "")}\n`)
+      const data = part.data instanceof Uint8Array ? part.data : String(part.data)
+      h.update(createHash("sha256").update(data).digest())
+    }
   }
   return h.digest("hex").slice(0, 16)
 }
@@ -81,17 +87,20 @@ interface TurnHistory {
   /** For each of OpenCode's user messages, a fingerprint of it and every earlier one. */
   readonly hashes: readonly string[]
   readonly checkpoint: string
+  readonly firstFile?: number
 }
 
 export function readTurnHistory(prompt: LanguageModelV3Prompt): TurnHistory {
   const hashes: string[] = []
   let chain = ""
+  let firstFile: number | undefined
   for (const msg of prompt) {
     if (msg.role !== "user") continue
+    if (firstFile === undefined && msg.content.some((p) => p.type === "file")) firstFile = hashes.length
     chain = createHash("sha256").update(`${chain}:${userMessageHash(msg)}`).digest("hex").slice(0, 24)
     hashes.push(chain)
   }
-  return { hashes, checkpoint: checkpointFingerprint(prompt) }
+  return { hashes, checkpoint: checkpointFingerprint(prompt), firstFile }
 }
 
 /**
@@ -103,6 +112,7 @@ export function readTurnHistory(prompt: LanguageModelV3Prompt): TurnHistory {
  */
 export function historyDiverged(record: DeliveredTurns | undefined, history: TurnHistory): boolean {
   if (!record || record.checkpoint !== history.checkpoint) return false
+  if (!record.filesHashed && history.firstFile !== undefined && history.firstFile <= record.index) return false
   return history.hashes[record.index] !== record.hash
 }
 
@@ -110,7 +120,7 @@ export function historyDiverged(record: DeliveredTurns | undefined, history: Tur
 export function recordDelivery(history: TurnHistory, acpSessionId: string): DeliveredTurns | undefined {
   const index = history.hashes.length - 1
   if (index < 0) return undefined
-  return { acpSessionId, index, hash: history.hashes[index], checkpoint: history.checkpoint }
+  return { acpSessionId, index, hash: history.hashes[index], checkpoint: history.checkpoint, filesHashed: true }
 }
 
 const MAX_HANDOFF_CHARS = 120_000
@@ -120,6 +130,8 @@ function messageText(msg: LanguageModelV3Prompt[number]): string {
   if (typeof msg.content === "string") return msg.content
   const out: string[] = []
   for (const part of msg.content as any[]) {
+    if (isCompactionText(part?.text) || part?.text === "[Prior assistant step]") continue
+    if (part?.text?.startsWith("The server restarted while you were working.")) continue
     if (part?.type === "text" && typeof part.text === "string" && part.text.trim()) out.push(part.text)
     else if (part?.type === "file") out.push(`[Attached file: ${String(part.filename ?? "file")}]`)
   }

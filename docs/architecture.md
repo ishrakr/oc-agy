@@ -18,8 +18,8 @@ src/
 ├── tool-display.ts      agy tool calls → OpenCode-shaped tool parts (read, edit, shell, ...)
 ├── rpc.ts               RPC contract between the plugin and the GUI
 ├── gui.tsx              The ACP pill, popover and slash commands (gui-experimental)
-└── cli.ts               The agy-accounts command
-bin/agy-accounts.js      Built from src/cli.ts (committed)
+└── cli.ts               The oc-agy-acp command
+bin/oc-agy-acp.js        Built from src/cli.ts (committed)
 dist/gui-experimental.cjs Built from src/gui.tsx (committed)
 openchamber-quota/       Optional OpenChamber extension: quota in Work Status
 test/                    Bun tests: plugin, accounts, parity with T3 Code's behaviour
@@ -30,7 +30,7 @@ test/                    Bun tests: plugin, accounts, parity with T3 Code's beha
 1. **`index.ts`** registers one provider per account (`antigravity-acp`, `antigravity-acp-<id>`), each with its own `SessionBridgeManager`, and the AI SDK `sdk`/`language` hooks that return the bridge's language model.
 2. The **`context` hook** clears OpenCode's system prompt and tools (keeping only `question`) for Antigravity models, and runs the history sanitizer.
 3. The **`model.request` hook** passes the OpenCode session ID, request kind and selected variant as headers to the language model.
-4. **`SessionBridgeManager.doStream`** refuses non-interactive requests (compaction, title), checks cooldowns, checks that the session has no other provider's replies, and resolves the model and effort against the account's catalog.
+4. **`SessionBridgeManager.doStream`** requires a primary request and session ID, handles pending question answers, checks the latest user turn, provider markers and the persisted account binding, and resolves the model and effort against the account's catalog.
 5. It reuses or starts an **`AcpProcess`** (`acp-client.ts`), then `session/new` or `session/resume`, sets the mode, model and thought level, and sends the latest user message with `session/prompt`.
 6. If **`rewind-guard.ts`** finds the history no longer matches what `agy` received, a fresh `agy` session gets the kept conversation once.
 7. `session/update` notifications stream back as text, reasoning and tool parts (`tool-display.ts`); permission requests go through OpenCode's permission service or, for questions, `question-bridge.ts`.
@@ -44,8 +44,9 @@ OpenCode's `compaction` hook doesn't say why it runs, but OpenCode publishes `se
 
 | Kept in | What |
 | :--- | :--- |
+| OpenCode plugin storage, shared by all accounts | Session owner (`antigravity-acp:owner:<session>`). Reset keeps it; session deletion removes it. Older sessions use delivered-turn records to establish ownership. |
 | OpenCode plugin storage, per account scope | Antigravity session ID per OpenCode session, delivered turns, cooldowns, model catalog (`model-catalog:v2`) |
-| `accounts.json` | Extra accounts and the main on/off switch |
+| `accounts.json` | Extra accounts, retired provider IDs and the main on/off switch |
 | Account folders | `agy`'s own data, including its login (never read by the plugin) |
 | Attachment folders | PDF copies per session |
 
@@ -60,7 +61,7 @@ The main account keeps the storage keys it had before accounts existed (`antigra
 | Command | Output | When |
 | :--- | :--- | :--- |
 | `bun run build:gui` | `dist/gui-experimental.cjs` | `src/gui.tsx` or what it imports changed |
-| `bun run build:cli` | `bin/agy-accounts.js` | `src/cli.ts`, `src/accounts.ts` or what they import changed |
+| `bun run build:cli` | `bin/oc-agy-acp.js` | `src/cli.ts`, `src/accounts.ts` or what they import changed |
 | `bun run build` in `openchamber-quota/` | `service/main.js`, `status/main.js` | the extension's sources, or `src/accounts.ts` / `src/acp-client.ts`, changed |
 
-CI rebuilds all three and fails if the committed output differs.
+CI runs both packages' type checks, tests and builds on Linux, macOS and Windows. The Linux job compares the generated bundles with the committed files.

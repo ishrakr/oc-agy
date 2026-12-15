@@ -5,6 +5,7 @@ import type {
 import type { AcpContentBlock } from "./acp-client.js"
 import { isAntigravityProvider } from "./account-ids.js"
 import { isAcpToolName } from "./tool-display.js"
+import { isCompactionText } from "./rewind-guard.js"
 
 /** The Antigravity entry of a metadata record, under any account's provider key. */
 function antigravityEntry(record: unknown): unknown {
@@ -16,7 +17,7 @@ function antigravityEntry(record: unknown): unknown {
 }
 
 export const API_ERROR_ABORT_PATTERN =
-  /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i
+  /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\((?:ACP )?code (?:429|403)\)|PERMISSION_DENIED/i
 
 function truncateText(text: string, maxLen = 6000): string {
   if (text.length <= maxLen) return text
@@ -203,9 +204,10 @@ export function extractToolResultsFromPrompt(
   const results = new Map<string, { text: string; isError: boolean }>()
   for (let i = prompt.length - 1; i >= 0; i--) {
     const msg = prompt[i]
+    if (msg.role === "user") break
     if (msg.role !== "tool" && msg.role !== "assistant") continue
     for (const part of msg.content) {
-      if (part.type !== "tool-result") continue
+      if (part.type !== "tool-result" || part.toolName !== "question") continue
       if (!expectedCallIds.has(part.toolCallId) || results.has(part.toolCallId)) continue
       results.set(part.toolCallId, formatToolResultOutput(part.output))
     }
@@ -253,17 +255,20 @@ function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {
   }
 }
 
-function hasAcpMarker(msg: LanguageModelV3Prompt[number]): boolean {
+function hasAcpMarker(msg: LanguageModelV3Prompt[number], providerID?: string): boolean {
   if (msg.role !== "assistant") return false
-  if (antigravityEntry((msg as any).providerOptions) !== undefined) return true
-  if (antigravityEntry((msg as any).providerMetadata) !== undefined) return true
-  return (msg.content as any[]).some((part) => {
-    if (!part || typeof part !== "object") return false
-    return (
-      antigravityEntry((part as any).providerOptions) !== undefined ||
-      antigravityEntry((part as any).providerMetadata) !== undefined
-    )
-  })
+  let found = false
+  for (const holder of [msg, ...msg.content] as any[]) {
+    for (const record of [holder?.providerOptions, holder?.providerMetadata]) {
+      if (!record || typeof record !== "object") continue
+      for (const key of Object.keys(record)) {
+        if (!isAntigravityProvider(key) || record[key]?.localStatus === true) continue
+        if (providerID && key !== providerID) return false
+        if (record[key]?.acp === true) found = true
+      }
+    }
+  }
+  return found
 }
 
 function fileDataToBase64(data: Uint8Array | string | URL): string | undefined {
@@ -417,37 +422,30 @@ function attachmentName(filename: string | undefined): string {
  * (`promptCapabilities.audio: false`), so audio and other types are named
  * in text only.
  */
+export function latestUserTurn(prompt: LanguageModelV3Prompt) {
+  const latest = prompt.findLast((m) => m.role !== "system")
+  if (latest?.role !== "user") return undefined
+  const parts = latest.content.filter((part) => part.type === "file" || (
+    part.type === "text" && part.text.trim() && !isCompactionText(part.text) &&
+    !part.text.trimStart().startsWith("The server restarted while you were working.")
+  ))
+  return parts.length ? parts : undefined
+}
+
 export function buildThinAcpPromptBlocks(
   prompt: LanguageModelV3Prompt,
   options: AcpPromptOptions = {},
 ): AcpContentBlock[] {
-  const nonSystem = prompt.filter((m) => m.role !== "system")
-  if (nonSystem.length === 0) {
-    return [{ type: "text", text: "Continue." }]
-  }
-  // Latest human user message is the only turn trigger.
-  let lastUserIdx = nonSystem.length - 1
-  while (lastUserIdx >= 0 && nonSystem[lastUserIdx].role !== "user") {
-    lastUserIdx--
-  }
-  const currentUserMsg = lastUserIdx >= 0 ? nonSystem[lastUserIdx] : undefined
   const blocks: AcpContentBlock[] = []
   let totalBytes = 0
-  if (currentUserMsg && currentUserMsg.role === "user") {
-    for (const part of currentUserMsg.content) {
-      if (part.type === "text") {
-        if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
-        }
-      } else if (part.type === "file") {
-        const block = attachmentBlock(part, options, totalBytes)
-        totalBytes += block.bytes
-        blocks.push(block.block)
-      }
+  for (const part of latestUserTurn(prompt) ?? []) {
+    if (part.type === "text") {
+      blocks.push({ type: "text", text: part.text })
+    } else if (part.type === "file") {
+      const block = attachmentBlock(part, options, totalBytes)
+      totalBytes += block.bytes
+      blocks.push(block.block)
     }
-  }
-  if (blocks.length === 0) {
-    blocks.push({ type: "text", text: "Continue." })
   }
   return blocks
 }
@@ -529,13 +527,13 @@ function isSanitizerPlaceholder(msg: LanguageModelV3Prompt[number]): boolean {
  * keeps a thread on one provider): the user starts a new session instead.
  * Plugin notices and compaction placeholders are not another model's turns.
  */
-export function hasNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): boolean {
+export function hasNonAcpAssistantHistory(prompt: LanguageModelV3Prompt, providerID?: string): boolean {
   for (const msg of prompt) {
     if (msg.role !== "assistant" || !Array.isArray(msg.content)) continue
     if (msg.content.length === 0) continue
     if (isLocalStatusMessage(msg)) continue
     if (isSanitizerPlaceholder(msg)) continue
-    if (!hasAcpMarker(msg)) return true
+    if (!hasAcpMarker(msg, providerID)) return true
   }
   return false
 }
@@ -552,17 +550,8 @@ export function isLocalStatusMessage(msg: LanguageModelV3Prompt[number]): boolea
     const meta = antigravityEntry(holder.providerMetadata) ?? antigravityEntry(holder.providerOptions)
     return !!meta && typeof meta === "object" && (meta as any).localStatus === true
   }
-  if (check(msg)) return true
-  if (check((msg as any).providerOptions)) return true
-  if (check((msg as any).providerMetadata)) return true
-  const content = (msg as any).content
-  if (Array.isArray(content)) {
-    for (const part of content) {
-      if (!part || typeof part !== "object") continue
-      if (check(part)) return true
-    }
-  }
-  return false
+  if (msg.role !== "assistant") return false
+  return check(msg) || (msg.content.length > 0 && msg.content.every(check))
 }
 
 /**

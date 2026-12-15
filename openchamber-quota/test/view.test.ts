@@ -103,7 +103,7 @@ describe("several accounts", () => {
     accounts: [
       { id: "main", name: "Main", data: usage },
       { id: "work", name: "Work", data: usage },
-      { id: "spare", name: "Spare", data: failure('Not signed in. Run: agy-accounts login "Spare"') },
+      { id: "spare", name: "Spare", data: failure('Not signed in. Run: oc-agy-acp login "Spare"') },
     ],
   }
 
@@ -117,7 +117,7 @@ describe("several accounts", () => {
     expect(views[1].groups[0]).toMatchObject({ name: "Gemini", current: true })
     // The same model on another account is not this session's quota.
     expect(views[0].groups.some((g) => g.current)).toBe(false)
-    expect(views[2].error).toContain("agy-accounts login")
+    expect(views[2].error).toContain("oc-agy-acp login")
   })
 
   test("outside Antigravity sessions nothing is marked, in the order added", () => {

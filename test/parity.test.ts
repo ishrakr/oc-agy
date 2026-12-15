@@ -137,7 +137,7 @@ async function turn(bridge: SessionBridgeManager, sid: string, prompt: any[], mo
   const lm = bridge.createLanguageModel(model)
   const res = await lm.doStream({
     prompt,
-    headers: { "x-opencode-session-id": sid, "x-opencode-variant": variant },
+    headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary", "x-opencode-variant": variant },
   } as any)
   return readAllParts(res.stream)
 }
@@ -200,24 +200,53 @@ describe("attachments (T3 Code parity)", () => {
     const root = tmpDir()
     const { bridge, procs } = makeBridge({ ctx, attachmentsDir: root })
     try {
-      await turn(bridge, "ses/pdf", [
+      await turn(bridge, "ses_pdf", [
         user("summarize", [{ type: "file", mediaType: "application/pdf", filename: "r.pdf", data: pdfBytes }]),
       ])
-      expect(procs[0].extraDirs).toContain(root)
+      expect(procs[0].extraDirs).toEqual([path.join(root, "ses_pdf")])
       const link = procs[0].prompts[0].blocks.find((b: any) => b.type === "resource_link")
       const file = fileURLToPath(link.uri)
       expect(path.dirname(file)).toBe(path.join(root, "ses_pdf"))
       expect(fs.readFileSync(file).equals(pdfBytes)).toBe(true)
-      expect(fs.statSync(file).mode & 0o777).toBe(0o600)
-      await bridge.resetSession("ses/pdf")
+      if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o777).toBe(0o600)
+      await bridge.resetSession("ses_pdf")
       expect(fs.existsSync(path.join(root, "ses_pdf"))).toBe(false)
     } finally {
       await bridge.disposeAll()
     }
   })
+
+  test("a first PDF after a text turn resumes in a scoped process; cold deletion removes its data", async () => {
+    const { ctx, store } = makeCtx()
+    const root = tmpDir()
+    const { bridge, procs } = makeBridge({ ctx, attachmentsDir: root })
+    const first = user("hello")
+    await turn(bridge, "ses_pdf2", [first])
+    await turn(bridge, "ses_pdf2", [first, assistant("hi"), user("read", [
+      { type: "file", mediaType: "application/pdf", filename: "r.pdf", data: pdfBytes },
+    ])])
+    expect(procs[0].extraDirs).toEqual([])
+    expect(procs[1].extraDirs).toEqual([path.join(root, "ses_pdf2")])
+    expect(procs[1].prompts[0].sessionId).toBe(procs[0].prompts[0].sessionId)
+    await bridge.disposeAll()
+    const cold = makeBridge({ ctx, attachmentsDir: root })
+    await cold.bridge.deleteSession("ses_pdf2")
+    expect(fs.existsSync(path.join(root, "ses_pdf2"))).toBe(false)
+    expect(store.has("antigravity-acp:session:ses_pdf2")).toBe(false)
+    expect(cold.procs).toHaveLength(0)
+    await cold.bridge.disposeAll()
+  })
 })
 
 describe("rewind and edit guard", () => {
+  test("changing an attachment without renaming it is an edit", () => {
+    const history = (text: string) => readTurnHistory([user("read", [
+      { type: "file", filename: "same.txt", mediaType: "text/plain", data: Buffer.from(text) },
+    ])] as any)
+    const record = recordDelivery(history("before"), "acp-1")!
+    expect(historyDiverged(record, history("after"))).toBe(true)
+    expect(historyDiverged({ ...record, filesHashed: undefined }, history("after"))).toBe(false)
+  })
   test("detects a removed or edited message, not added ones", () => {
     const first = readTurnHistory([user("one")] as any)
     const rec = recordDelivery(first, "acp-1")!
@@ -302,6 +331,34 @@ describe("rewind and edit guard", () => {
 })
 
 describe("model availability and defaults", () => {
+  test("aborting while setting a model never dispatches the pending prompt", async () => {
+    const { ctx } = makeCtx()
+    const controller = new AbortController()
+    const { bridge, procs } = makeBridge({ ctx, setModel: async () => controller.abort() })
+    try {
+      const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+        headers: { "x-opencode-session-id": "ses_abort", "x-opencode-request-kind": "primary" },
+        prompt: [user("cancel this")] as any,
+        abortSignal: controller.signal,
+      })
+      expect((await readAllParts(stream)).at(-1).finishReason.raw).toBe("cancelled")
+      expect(procs[0].prompts).toHaveLength(0)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("model selection stops on ACP quota errors rather than trying a config fallback", async () => {
+    const { ctx } = makeCtx()
+    const { bridge, procs } = makeBridge({ ctx, setModel: async () => { throw new Error("blocked (ACP code 429)") } })
+    try {
+      expect((await turn(bridge, "ses_quota", [user("hi")])).at(-1).finishReason.raw).toBe("setup_failed")
+      expect((await turn(bridge, "ses_quota", [user("again")])).at(-1).finishReason.raw).toBe("circuit_open")
+      expect(procs[0].prompts).toHaveLength(0)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
   test("an unknown model or thinking level is an error, not a substitute", () => {
     expect(() => resolveAcpModelTarget(FALLBACK_MODELS, "gemini-9")).toThrow(UnavailableModelError)
     expect(() => resolveAcpModelTarget(FALLBACK_MODELS, "gemini-4-argon", "xhigh")).toThrow(/low, medium, high/)
@@ -366,8 +423,8 @@ describe("Allow for this thread", () => {
     expect(long.endsWith("...")).toBe(true)
   })
 
-  async function requestPermission(options: any[]) {
-    const { ctx, asserts } = makeCtx()
+  async function requestPermission(options: any[], auto = false) {
+    const { ctx, asserts } = makeCtx(auto ? () => Effect.fail("deny") : undefined)
     let outcome: any
     const { bridge } = makeBridge({
       ctx,
@@ -381,7 +438,7 @@ describe("Allow for this thread", () => {
       },
     })
     try {
-      await bridge.setMode("ses-perm", "default")
+      if (!auto) await bridge.setMode("ses-perm", "default")
       await turn(bridge, "ses-perm", [user("run ls")])
     } finally {
       await bridge.disposeAll()
@@ -413,6 +470,15 @@ describe("Allow for this thread", () => {
     expect(assert.save).toBeUndefined()
     expect(assert.metadata[ANTIGRAVITY_WARNING_METADATA_KEY]).toBeUndefined()
   })
+
+  test("Auto honors explicit permission denials and never guesses at unknown options", async () => {
+    const { assert, outcome } = await requestPermission([
+      { kind: "allow_once", optionId: "yes" }, { kind: "reject_once", optionId: "no" },
+    ], true)
+    expect(assert.action).toBe("antigravity.execute")
+    expect(outcome).toEqual({ outcome: "selected", optionId: "no" })
+    expect((await requestPermission([{ optionId: "allow-forever" }])).outcome).toEqual({ outcome: "cancelled" })
+  })
 })
 
 describe("compaction", () => {
@@ -422,7 +488,7 @@ describe("compaction", () => {
       ctx,
       onPrompt: (proc, _sid, blocks) => {
         if (blocks[0]?.text === "/compact") {
-          proc.options.onUpdate?.("x", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Compacted 40k tokens." } })
+          proc.options.onUpdate?.(_sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Compacted 40k tokens." } })
         }
         return { stopReason: "end_turn" }
       },
@@ -462,7 +528,7 @@ describe("compaction", () => {
       ctx,
       onPrompt: (proc, _sid, blocks) => {
         if (blocks[0]?.text === "/compact") {
-          proc.options.onUpdate?.("x", {
+          proc.options.onUpdate?.(_sid, {
             sessionUpdate: "agent_message_chunk",
             content: { type: "text", text: "⚠ Individual quota reached. Resets in 2h." },
           })
@@ -482,6 +548,15 @@ describe("compaction", () => {
 })
 
 describe("compaction requests", () => {
+  test("one event cannot authorize competing hooks or a later precompute", async () => {
+    const reqs = new CompactionRequests()
+    const waiting = [reqs.take("ses"), reqs.take("ses")]
+    reqs.note("ses", "manual")
+    expect(await Promise.all(waiting)).toEqual([undefined, undefined])
+    reqs.note("ses", "manual")
+    reqs.end("ses")
+    expect(await reqs.take("ses", 1)).toBeUndefined()
+  })
   test("pairs the started event with the hook, in either order", async () => {
     const reqs = new CompactionRequests()
     reqs.note("a", "manual")
