@@ -39,7 +39,7 @@ const main = (data = usage): AccountsQuota => ({ accounts: [{ id: "main", name: 
 describe("which sessions are Antigravity's", () => {
   test("the main provider and each account's provider", () => {
     expect(antigravityTargetOf("antigravity-acp/gemini-4-neon")).toEqual({ account: "main", modelId: "gemini-4-neon" })
-    expect(antigravityTargetOf("antigravity-acp-work/claude-opus-5-5")).toEqual({ account: "work", modelId: "claude-opus-5-5" })
+    expect(antigravityTargetOf("oc-agy-acp-work/claude-opus-5-5")).toEqual({ account: "work", modelId: "claude-opus-5-5" })
     expect(antigravityTargetOf("fs-cortex/claude-opus-latest")).toBeNull()
     expect(antigravityTargetOf("google/gemini-3-pro")).toBeNull()
     expect(antigravityTargetOf(undefined)).toBeNull()

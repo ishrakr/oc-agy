@@ -40,6 +40,7 @@ import {
   isSyntheticRestartAfterError,
 } from "./history-sanitizer.js"
 import { MAIN_ACCOUNT_ID, accountProviderID, stateDir } from "./accounts.js"
+import { accountIdOfProvider } from "./account-ids.js"
 import type { AcpMode, AcpSessionState } from "./rpc.js"
 import {
   buildKeptConversation,
@@ -573,7 +574,10 @@ export class SessionBridgeManager {
 
   private async sessionOwner(sessionID: string, claim: boolean): Promise<string | undefined> {
     const owner = await Effect.runPromise(this.ctx.storage.get(`antigravity-acp:owner:${sessionID}`))
-    if (owner !== undefined) return typeof owner === "string" ? owner : "invalid"
+    if (owner !== undefined) {
+      const accountId = accountIdOfProvider(owner)
+      return accountId ? accountProviderID(accountId) : "invalid"
+    }
     // Before owner records, only a delivered turn proves ownership. A warm
     // process can have an ACP ID on an account that never received a prompt.
     let previous: string | undefined

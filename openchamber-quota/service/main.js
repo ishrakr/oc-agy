@@ -17,9 +17,7 @@ import os from "node:os";
 import path from "node:path";
 
 // ../src/account-ids.ts
-var MAIN_PROVIDER_ID = "antigravity-acp";
 var MAIN_ACCOUNT_ID = "main";
-var ACCOUNT_PROVIDER_PREFIX = `${MAIN_PROVIDER_ID}-`;
 function isExtraAccountId(id) {
   return typeof id === "string" && /^[a-z0-9][a-z0-9-]{0,31}$/.test(id) && id !== MAIN_ACCOUNT_ID;
 }

@@ -84,10 +84,10 @@ To pass options, such as a [sign-in method](./sign-in.md), use the object form i
 
 ### From npm
 
-The package is published as `@ishrakr/opencode-antigravity-acp` when a version tag is released. Once it is on npm:
+The package is published as `@ishrakr/oc-agy-acp` when a version tag is released. Once it is on npm:
 
 ```bash
-opencode plugin add @ishrakr/opencode-antigravity-acp
+opencode plugin add @ishrakr/oc-agy-acp
 opencode service restart
 ```
 

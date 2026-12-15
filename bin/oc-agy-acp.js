@@ -15,14 +15,13 @@ import os from "node:os";
 import path from "node:path";
 
 // src/account-ids.ts
-var MAIN_PROVIDER_ID = "antigravity-acp";
+var MAIN_PROVIDER_ID = "oc-agy-acp";
 var MAIN_ACCOUNT_ID = "main";
-var ACCOUNT_PROVIDER_PREFIX = `${MAIN_PROVIDER_ID}-`;
 function isExtraAccountId(id) {
   return typeof id === "string" && /^[a-z0-9][a-z0-9-]{0,31}$/.test(id) && id !== MAIN_ACCOUNT_ID;
 }
 function accountProviderID(accountId) {
-  return accountId === MAIN_ACCOUNT_ID ? MAIN_PROVIDER_ID : `${ACCOUNT_PROVIDER_PREFIX}${accountId}`;
+  return accountId === MAIN_ACCOUNT_ID ? MAIN_PROVIDER_ID : `${MAIN_PROVIDER_ID}-${accountId}`;
 }
 
 // src/accounts.ts
@@ -356,7 +355,7 @@ async function main(argv) {
       const rows = [
         [
           "Main",
-          "antigravity-acp",
+          MAIN_PROVIDER_ID,
           mainEnabled ? "your normal agy login (~/.gemini)" : "off (oc-agy-acp main on)"
         ],
         ...accounts.map((a) => [

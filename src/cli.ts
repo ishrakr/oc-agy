@@ -8,6 +8,7 @@ import { resolveAgyBinary } from "./acp-client.js"
 import {
   accountAgyArgs,
   accountAgyEnv,
+  MAIN_PROVIDER_ID,
   accountHome,
   accountProviderID,
   findAccount,
@@ -94,7 +95,7 @@ async function main(argv: readonly string[]): Promise<number> {
       const rows = [
         [
           "Main",
-          "antigravity-acp",
+          MAIN_PROVIDER_ID,
           mainEnabled ? "your normal agy login (~/.gemini)" : "off (oc-agy-acp main on)",
         ],
         ...accounts.map((a) => [

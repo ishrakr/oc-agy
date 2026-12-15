@@ -2,7 +2,7 @@
 
 ## Architecture Threat Model
 
-`opencode-antigravity-acp` runs entirely locally on your machine:
+`oc-agy-acp` runs entirely locally on your machine:
 
 - **Stdio child process:** Spawns Google's official `agy acp --stdio --process-per-session` binary as the current user. The plugin opens no network listener. (The optional OpenChamber quota extension runs a service on 127.0.0.1 that answers only requests carrying OpenChamber's token.)
 - **Credentials:** `agy` keeps its own Google sign-in; the plugin never reads its token files. Each extra account's login is a `0600` file in its own `0700` folder, kept there by `agy`'s `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` setting; `oc-agy-acp logout` and `remove` delete it. An API key set in the plugin's options or `ANTIGRAVITY_ACP_*` variables is passed only to the `agy` process, through its environment. Ambient Gemini and Google Cloud credential variables are removed from that environment, except `GOOGLE_APPLICATION_CREDENTIALS` for Agent Platform with Application Default Credentials.

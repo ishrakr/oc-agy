@@ -27,7 +27,7 @@ test/                    Bun tests: plugin, accounts, parity with T3 Code's beha
 
 ## How a turn flows
 
-1. **`index.ts`** registers one provider per account (`antigravity-acp`, `antigravity-acp-<id>`), each with its own `SessionBridgeManager`, and the AI SDK `sdk`/`language` hooks that return the bridge's language model.
+1. **`index.ts`** registers one provider per account (`oc-agy-acp`, `oc-agy-acp-<id>`), each with its own `SessionBridgeManager`, and the AI SDK `sdk`/`language` hooks that return the bridge's language model.
 2. The **`context` hook** clears OpenCode's system prompt and tools (keeping only `question`) for Antigravity models, and runs the history sanitizer.
 3. The **`model.request` hook** passes the OpenCode session ID, request kind and selected variant as headers to the language model.
 4. **`SessionBridgeManager.doStream`** requires a primary request and session ID, handles pending question answers, checks the latest user turn, provider markers and the persisted account binding, and resolves the model and effort against the account's catalog.
@@ -50,7 +50,7 @@ OpenCode's `compaction` hook doesn't say why it runs, but OpenCode publishes `se
 | Account folders | `agy`'s own data, including its login (never read by the plugin) |
 | Attachment folders | PDF copies per session |
 
-The main account keeps the storage keys it had before accounts existed (`antigravity-acp:...`); extra accounts use `antigravity-acp:account:<id>:...`.
+The plugin and RPC registration IDs stay `antigravity-acp` so OpenCode continues using the existing storage namespace. Main keys begin with `antigravity-acp:`, and extra accounts use `antigravity-acp:account:<id>:`. The previous provider IDs are recognized when reading session ownership and reply metadata, but only the new IDs appear in the model picker.
 
 ## GUI
 

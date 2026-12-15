@@ -1,7 +1,9 @@
 import { Plugin } from "@opencode/plugin/effect"
 import { Effect, Stream } from "effect"
 import { isLegacyAcpModel, resolveAcpAuthConfig, type AcpDiscoveredModel } from "./acp-client.js"
+import { STORAGE_PLUGIN_ID } from "./account-ids.js"
 import {
+  MAIN_ACCOUNT_ID,
   MAIN_PROVIDER_ID,
   accountProviderID,
   hasSavedLogin,
@@ -12,6 +14,8 @@ import { AUTO_COMPACTION_SUMMARY, CompactionRequests } from "./compaction.js"
 import { sanitizeForAcpModel, sanitizeForNonAcpModel } from "./history-sanitizer.js"
 import { AcpRpc, isAcpSessionID } from "./rpc.js"
 import { ACP_CONTEXT_WINDOW, ANTIGRAVITY_WARNING_METADATA_KEY, deleteSessionData, SessionBridgeManager } from "./session-bridge.js"
+
+const SDK_PACKAGE = `aisdk:${MAIN_PROVIDER_ID}`
 
 function buildModelEntries(
   models: readonly AcpDiscoveredModel[],
@@ -25,7 +29,7 @@ function buildModelEntries(
     type: "chat",
     family: m.family ?? m.id,
     name: m.name,
-    package: "aisdk:antigravity-acp",
+    package: SDK_PACKAGE,
     // Per-bridge-generation marker. OpenCode caches LanguageModelV3 objects
     // keyed by {providerID, id, modelID, package, settings, headers, body,
     // limit} and never evicts on plugin reload, so a reloaded plugin would
@@ -72,14 +76,14 @@ function summarizeTitleFromMessages(messages: readonly any[]): string | undefine
 }
 
 export default Plugin.define({
-  id: MAIN_PROVIDER_ID,
+  id: STORAGE_PLUGIN_ID,
   effect: (ctx) =>
     Effect.gen(function* () {
       const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
       // An invalid sign-in setting stops the plugin from loading instead of
       // silently using a different method.
       const { accounts, mainEnabled, retired } = yield* Effect.try(() => readRegistry())
-      const accountIds = ["main", ...accounts.map((a) => a.id), ...retired]
+      const accountIds = [MAIN_ACCOUNT_ID, ...accounts.map((a) => a.id), ...retired]
       const reloadProviders = () => {
         Effect.runFork(ctx.provider.reload().pipe(Effect.catch(() => Effect.void)))
       }
@@ -135,8 +139,10 @@ export default Plugin.define({
 
       yield* ctx.provider.transform((editor) => {
         for (const id of accountIds) {
-          const providerID = accountProviderID(id) as any
-          if (editor.get(providerID)) editor.remove(providerID)
+          const legacyID = id === MAIN_ACCOUNT_ID ? STORAGE_PLUGIN_ID : `${STORAGE_PLUGIN_ID}-${id}`
+          for (const providerID of [legacyID, accountProviderID(id)]) {
+            if (editor.get(providerID)) editor.remove(providerID)
+          }
         }
         for (const [providerID, b] of bridges) {
           // An account whose models are not known yet (not signed in, or
@@ -148,7 +154,7 @@ export default Plugin.define({
               id: providerID as any,
               name: name ? `Antigravity (${name})` : "Antigravity (ACP)",
               activation: "enabled",
-              package: "aisdk:antigravity-acp",
+              package: SDK_PACKAGE,
             } as any,
             models: buildModelEntries(b.getModels(), bridgeGeneration, providerID) as any,
           })
@@ -156,7 +162,7 @@ export default Plugin.define({
       })
 
       for (const [providerID, b] of bridges) {
-        // Both sdk and language AISDK hooks are required when using "aisdk:antigravity-acp"
+        // Both SDK and language hooks are required for the custom package.
         yield* ctx.aisdk.hook(
           "sdk",
           (input) =>
@@ -231,7 +237,7 @@ export default Plugin.define({
         Effect.sync(() => {
           const b = bridgeFor(input.model.providerID)
           if (b) {
-            sanitizeForAcpModel(input.messages as any[])
+            sanitizeForAcpModel(input.messages as any[], b.providerID)
             const question = input.tools.question
             b.updateContextSnapshot(input.sessionID, {
               agent: input.agent,

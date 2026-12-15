@@ -42,9 +42,9 @@ Names are case-insensitive, at most 40 characters, and can't be `main`. Quote na
 Example `list` output:
 
 ```text
-Main      antigravity-acp            your normal agy login (~/.gemini)
-Work      antigravity-acp-work       signed in
-Personal  antigravity-acp-personal   not signed in
+Main      oc-agy-acp            your normal agy login (~/.gemini)
+Work      oc-agy-acp-work       signed in
+Personal  oc-agy-acp-personal   not signed in
 ```
 
 ## Using your main Google account

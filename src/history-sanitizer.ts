@@ -3,7 +3,7 @@ import type {
   LanguageModelV3ToolResultOutput,
 } from "@ai-sdk/provider"
 import type { AcpContentBlock } from "./acp-client.js"
-import { isAntigravityProvider } from "./account-ids.js"
+import { accountIdOfProvider, isAntigravityProvider } from "./account-ids.js"
 import { isAcpToolName } from "./tool-display.js"
 import { isCompactionText } from "./rewind-guard.js"
 
@@ -129,10 +129,24 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
  * Rewrites native compaction parts, effort parts, and provider media refs before
  * OpenCode's AI SDK adapter serializes history into LanguageModelV3Prompt.
  */
-export function sanitizeForAcpModel(messages: any[]): void {
+export function sanitizeForAcpModel(messages: any[], providerID?: string): void {
+  const accountId = accountIdOfProvider(providerID)
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]
     if (!msg || !Array.isArray(msg.content)) continue
+
+    // OpenCode only forwards provider metadata matching the selected model.
+    // Copy the previous ID's metadata to the new ID for the same account.
+    if (providerID && accountId && msg.role === "assistant") {
+      for (const holder of [msg, ...msg.content]) {
+        for (const field of ["providerMetadata", "providerOptions"]) {
+          const record = holder?.[field]
+          if (!record || typeof record !== "object" || record[providerID] !== undefined) continue
+          const previous = Object.keys(record).find((key) => accountIdOfProvider(key) === accountId)
+          if (previous) holder[field] = { ...record, [providerID]: record[previous] }
+        }
+      }
+    }
 
     let changed = false
     const nextContent: any[] = []
@@ -263,7 +277,7 @@ function hasAcpMarker(msg: LanguageModelV3Prompt[number], providerID?: string): 
       if (!record || typeof record !== "object") continue
       for (const key of Object.keys(record)) {
         if (!isAntigravityProvider(key) || record[key]?.localStatus === true) continue
-        if (providerID && key !== providerID) return false
+        if (providerID && accountIdOfProvider(key) !== accountIdOfProvider(providerID)) return false
         if (record[key]?.acp === true) found = true
       }
     }

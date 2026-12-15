@@ -21,7 +21,7 @@ Thanks for your interest in contributing!
    bun run build:cli
    ```
 
-3. Test locally in OpenCode by placing or symlinking the repo into `~/.config/opencode/plugins/opencode-antigravity-acp`, then running:
+3. Test locally in OpenCode by placing or symlinking the repo into `~/.config/opencode/plugins/oc-agy-acp`, then running:
 
    ```bash
    opencode service restart
@@ -72,4 +72,4 @@ Releases publish to npm automatically — no tokens, no 2FA prompts:
 2. Commit, then tag and push: `git tag vX.Y.Z && git push origin main vX.Y.Z` (the tag must equal `package.json` `version`, or CI fails loudly).
 3. The `publish` workflow runs `typecheck` + `test` + `build:gui` + `build:cli` and checks the committed bundles, then `npm publish --provenance` via OIDC trusted publishing.
 
-One-time setup (repo owner only): on npmjs.com, open the package Settings → Trusted Publisher and add this GitHub repository. After that, publishing needs no stored secrets.
+One-time setup (repo owner only): on npmjs.com, set up `@ishrakr/oc-agy-acp` to trust the publish workflow from `ishrakr/oc-agy-acp`. After that, publishing needs no stored secrets.

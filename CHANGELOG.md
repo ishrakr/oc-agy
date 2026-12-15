@@ -4,6 +4,7 @@ Versions of the plugin (`package.json`). The OpenChamber quota extension has its
 
 ## Unreleased
 
+- Renamed the npm package to `@ishrakr/oc-agy-acp` and provider IDs to `oc-agy-acp` and `oc-agy-acp-<id>`. Select the corresponding provider for existing sessions that still use an old ID. Account sign-ins and session ownership are retained.
 - Renamed the accounts command to `oc-agy-acp`. Update scripts that invoke `agy-accounts`.
 - Bound sessions to the selected account across compaction, reset and restart. Disabled, signed-out and unknown providers no longer route to Main. Removed account IDs stay retired.
 - Honored ACP v1 capabilities and empty resume responses, stopped automatic approvals of explicit permission requests, and guarded cancelled, auxiliary and competing compaction requests.

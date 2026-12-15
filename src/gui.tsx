@@ -20,7 +20,7 @@ import {
 } from "@opencode/plugin/gui"
 import { AcpRpc, type AcpMode, type AcpSessionState } from "./rpc.js"
 
-import { MAIN_PROVIDER_ID, isAntigravityProvider } from "./account-ids.js"
+import { MAIN_PROVIDER_ID, accountIdOfProvider, accountProviderID } from "./account-ids.js"
 const ERROR_BACKOFF_MS = 10_000
 
 const MODE_LABELS: Record<AcpMode, string> = {
@@ -674,11 +674,12 @@ export default Plugin.define({
       show(input): ComposerPillView | undefined {
         const model = input.screen.composer.model()
         const sessionID = input.session.id
-        if (!isAntigravityProvider(model?.providerID)) {
+        const accountID = accountIdOfProvider(model?.providerID)
+        if (!accountID) {
           if (providerOf.has(sessionID)) untrack(() => trackProvider(sessionID, ""))
           return undefined
         }
-        untrack(() => trackProvider(sessionID, model.providerID))
+        untrack(() => trackProvider(sessionID, accountProviderID(accountID)))
         const directory = input.session.directory
         const [readState] = untrack(() => getSessionSignal(sessionID))
         if (warmedSessions.has(sessionID)) scheduleInitialFetch(sessionID, directory)

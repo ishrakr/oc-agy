@@ -42,10 +42,10 @@ The plugin removes the `ANTIGRAVITY_ACP_*` variables before launching `agy`; see
 
 | Provider ID | Name in OpenCode | Account |
 | :--- | :--- | :--- |
-| `antigravity-acp` | Antigravity (ACP) | your normal `agy` login |
-| `antigravity-acp-<id>` | Antigravity (&lt;name&gt;) | an extra account, `<id>` from its name (`Work` → `work`) |
+| `oc-agy-acp` | Antigravity (ACP) | your normal `agy` login |
+| `oc-agy-acp-<id>` | Antigravity (&lt;name&gt;) | an extra account, `<id>` from its name (`Work` → `work`) |
 
-Use these IDs in OpenCode settings that take a `provider/model`, such as `antigravity-acp-work/gemini-4-hydrogen`.
+Use these IDs in OpenCode settings that take a `provider/model`, such as `oc-agy-acp-work/gemini-4-hydrogen`. If an existing setting or session still selects `antigravity-acp` or `antigravity-acp-<id>`, select the equivalent model on the renamed provider for the same account. Sign-ins, saved Antigravity conversations, and the account bound to each session are kept.
 
 ## Commands
 
