@@ -18,9 +18,13 @@ src/
 ├── tool-display.ts      agy tool calls → OpenCode-shaped tool parts (read, edit, shell, ...)
 ├── rpc.ts               RPC contract between the plugin and the GUI
 ├── gui.tsx              The ACP pill, popover and slash commands (gui-experimental)
+├── opencode-config.ts   Turns the plugin on and off in OpenCode's global config (installers)
 └── cli.ts               The oc-agy-acp command
 bin/oc-agy-acp.js        Built from src/cli.ts (committed)
+dist/server/             Built from src/index.ts and src/rpc.ts, dependencies bundled in (committed)
 dist/gui-experimental.cjs Built from src/gui.tsx (committed)
+install.ps1, install.sh  One-line installers; they download the release zip
+scripts/                 Bundle builders and the release zip builder
 openchamber-quota/       Optional OpenChamber extension: quota in Work Status
 test/                    Bun tests: plugin, accounts, parity with T3 Code's behaviour
 ```
@@ -60,8 +64,13 @@ The plugin and RPC registration IDs stay `antigravity-acp` so OpenCode continues
 
 | Command | Output | When |
 | :--- | :--- | :--- |
+| `bun run build:server` | `dist/server/index.js`, `dist/server/rpc.js` | any plugin source changed |
 | `bun run build:gui` | `dist/gui-experimental.cjs` | `src/gui.tsx` or what it imports changed |
 | `bun run build:cli` | `bin/oc-agy-acp.js` | `src/cli.ts`, `src/accounts.ts` or what they import changed |
+| `bun run build` | all three above | before committing |
 | `bun run build` in `openchamber-quota/` | `service/main.js`, `status/main.js` | the extension's sources, or `src/accounts.ts` / `src/acp-client.ts`, changed |
+| `bun run build:release` | `release/oc-agy-acp.zip` and `.sha256` | CI, for a GitHub release |
 
-CI runs both packages' type checks, tests and builds on Linux, macOS and Windows. The Linux job compares the generated bundles with the committed files.
+The server bundle includes `effect` and `@opencode/plugin`, so OpenCode loads it with no `node_modules` and no TypeScript loader. That is what lets the installers copy files and stop: OpenChamber's bundled server, for one, runs plain Node.js and can't install `github:` plugins or strip TypeScript parameter properties.
+
+CI runs both packages' type checks, tests and builds on Linux, macOS and Windows. The Linux job compares the generated bundles with the committed files. A `v*` tag builds the release zip and attaches it to a GitHub release, which is what the installers download.

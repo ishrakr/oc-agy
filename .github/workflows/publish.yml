@@ -5,7 +5,7 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write # Sigstore provenance attestation
+  contents: write # GitHub release and Sigstore provenance attestation
   id-token: write # npm OIDC trusted publishing, no stored tokens
 
 jobs:
@@ -26,10 +26,9 @@ jobs:
       - run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run typecheck
       - run: bun run test
-      - run: bun run build:gui
-      - run: bun run build:cli
+      - run: bun run build
       - name: Committed bundles are up to date
-        run: git diff --exit-code -- dist/gui-experimental.cjs bin/oc-agy-acp.js
+        run: git diff --exit-code -- dist bin/oc-agy-acp.js
       - name: Tag must match package.json version
         run: |
           TAG="${GITHUB_REF_NAME#v}"
@@ -38,5 +37,16 @@ jobs:
             echo "tag v$TAG does not match package.json version $PKG"
             exit 1
           fi
+      # The installers download this zip; publish it before npm so a failed
+      # npm step never leaves a tag without an installable release.
+      - run: bun run build:release
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="$(awk -v v="## ${GITHUB_REF_NAME#v}" 'index($0, v) == 1 {on=1; next} /^## / {on=0} on' CHANGELOG.md)"
+          gh release create "$GITHUB_REF_NAME" release/oc-agy-acp.zip release/oc-agy-acp.zip.sha256 \
+            --title "$GITHUB_REF_NAME" --notes "${notes:-See CHANGELOG.md}" --verify-tag
       - run: npm install -g npm@latest
       - run: npm publish --provenance --access public
+        continue-on-error: true # the GitHub release above is what the installers use

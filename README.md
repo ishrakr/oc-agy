@@ -19,27 +19,33 @@ Use **Google Antigravity** as the agent inside **OpenCode** (Desktop, CLI and Op
 
 ## Quick start
 
-1. Install the Antigravity CLI and sign in once:
+1. Install the [Antigravity CLI](https://antigravity.google/docs/getting-started/) and sign in once:
 
    ```bash
-   agy            # follow the sign-in; over SSH use: agy acp --login
-   agy --version  # should print a version
+   agy login
    ```
 
-2. Install the plugin and restart OpenCode:
+2. Install the plugin. One command; no Node.js, admin rights or build step:
+
+   ```powershell
+   # Windows (PowerShell)
+   irm https://raw.githubusercontent.com/ishrakr/oc-agy-acp/main/install.ps1 | iex
+   ```
 
    ```bash
-   opencode plugin add github:ishrakr/oc-agy-acp
-   opencode service restart
+   # macOS and Linux
+   curl -fsSL https://raw.githubusercontent.com/ishrakr/oc-agy-acp/main/install.sh | bash
    ```
 
-3. Pick a model under **Antigravity (ACP)** in the model picker and send a message.
+3. Restart OpenCode or OpenChamber, pick a model under **Antigravity (ACP)** and send a message.
 
-To add another Google account:
+To add another Google account, in a new terminal:
 
 ```bash
-npx --package=github:ishrakr/oc-agy-acp oc-agy-acp add "Work"
+oc-agy-acp add "Work"
 ```
+
+The installer works with OpenCode Desktop, the OpenCode CLI and OpenChamber, and also adds the quota extension when OpenChamber is running. Run it again to update. Details and manual steps are in [Installation](./docs/installation.md).
 
 ![Terminal output for oc-agy-acp list and help with example accounts](./assets/oc-agy-acp.png)
 

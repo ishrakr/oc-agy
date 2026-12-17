@@ -1,6 +1,6 @@
 {
   "name": "@ishrakr/oc-agy-acp",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "Run Google Antigravity as the agent in OpenCode through the official agy acp protocol, as an ACP client like T3 Code and Zed.",
   "author": "system1970",
   "license": "MIT",
@@ -22,8 +22,8 @@
   ],
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./rpc": "./src/rpc.ts",
+    ".": "./dist/server/index.js",
+    "./rpc": "./dist/server/rpc.js",
     "./gui-experimental": "./dist/gui-experimental.cjs"
   },
   "files": [
@@ -37,11 +37,10 @@
     "build:gui": "vite build",
     "test": "bun test ./test",
     "typecheck": "tsc --noEmit",
-    "build:cli": "bun run scripts/build-cli.ts"
-  },
-  "peerDependencies": {
-    "@opencode/plugin": "^2.3.2",
-    "effect": "^4.1.0"
+    "build:cli": "bun run scripts/build-cli.ts",
+    "build:server": "bun run scripts/build-server.ts",
+    "build": "bun run build:server && bun run build:gui && bun run build:cli",
+    "build:release": "bun run scripts/build-release.ts"
   },
   "devDependencies": {
     "@ai-sdk/provider": "^3.0.0",

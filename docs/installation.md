@@ -1,32 +1,115 @@
 # Installation
 
-## Requirements
+Three steps: install the Antigravity CLI, run one installer command, restart OpenCode.
 
-| What | Version | Check |
-| :--- | :--- | :--- |
-| OpenCode (Desktop, CLI or server) | 2.3.2 or later | `opencode --version` |
-| Antigravity CLI (`agy`) | a current release | `agy --version` |
-| Node.js | 18 or later, only for the `oc-agy-acp` command | `node --version` |
+## 1. Install and sign in to the Antigravity CLI
 
-Install the Antigravity CLI from [antigravity.google](https://antigravity.google). It installs to `~/.local/bin/agy` on macOS and Linux.
-
-### Sign in to `agy`
-
-For the Google account methods (the default), sign in once before using the plugin:
+Install `agy` from [antigravity.google](https://antigravity.google/docs/getting-started/), then sign in once:
 
 ```bash
-agy
+agy login                # opens a browser
+agy login --no-browser   # prints a link and asks for the code, for SSH or a machine without a browser
+agy login --status       # prints who is signed in
 ```
 
-On a machine without a browser, such as over SSH:
+On Windows, the official installer puts `agy.exe` in `%LOCALAPPDATA%\agy\bin`; on macOS and Linux it goes to `~/.local/bin/agy`. The plugin finds both. The API key and Agent Platform methods need no `agy` login; see [Sign-in methods](./sign-in.md).
+
+## 2. Run the installer
+
+**Windows** (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/ishrakr/oc-agy-acp/main/install.ps1 | iex
+```
+
+**macOS and Linux**:
 
 ```bash
-agy acp --login
+curl -fsSL https://raw.githubusercontent.com/ishrakr/oc-agy-acp/main/install.sh | bash
 ```
 
-It prints a Google link; open it on any device, sign in, and paste the code back. The API key and Agent Platform methods need no `agy` login; see [Sign-in methods](./sign-in.md).
+The installer needs no admin rights, no Node.js and no build tools. It:
 
-### When OpenCode can't find `agy`
+1. downloads the latest release (`oc-agy-acp.zip`, checked against its SHA-256) into `~/.config/opencode/oc-agy-acp` (`%USERPROFILE%\.config\opencode\oc-agy-acp` on Windows), replacing an earlier copy;
+2. adds `"./oc-agy-acp"` to `plugins` in your global `opencode.json`, keeping every other setting and any [plugin options](./sign-in.md) you set before;
+3. adds the `oc-agy-acp` command for [extra Google accounts](./accounts.md): on your user `PATH` on Windows, in `~/.local/bin` elsewhere;
+4. if OpenChamber is running, adds the [quota extension](../openchamber-quota/README.md) to it.
+
+Run the same command again to update. To install a specific version, set `OC_AGY_ACP_VERSION` first (for example `$env:OC_AGY_ACP_VERSION = "v0.8.0"` or `OC_AGY_ACP_VERSION=v0.8.0`). Set `OC_AGY_ACP_NO_QUOTA=1` to skip the OpenChamber extension.
+
+The `oc-agy-acp` command runs on Node.js when you have it, and otherwise on the JavaScript runtime that OpenCode or OpenChamber already ship. Open a new terminal after the first install so the command is on your `PATH`.
+
+## 3. Restart OpenCode
+
+- **OpenCode CLI or server:** `opencode service restart`
+- **OpenCode Desktop:** press `Ctrl+R`
+- **OpenChamber:** quit and reopen it
+
+Then:
+
+1. Open the model picker. **Antigravity (ACP)** lists the models your account may use. The list is read from `agy` in the background after OpenCode starts, so it can take a few seconds the first time.
+2. Pick a model. An **ACP** pill appears above the composer and goes from `Standby` to `Starting...` to `Connected`.
+3. Send a message.
+
+If the provider doesn't appear, see [Troubleshooting](./troubleshooting.md#no-antigravity-provider-in-the-model-picker).
+
+### OpenChamber quota
+
+If the installer added the quota extension, open **Settings → Extensions** in OpenChamber and allow its local service once. The **Antigravity** section then shows in Work Status. If OpenChamber wasn't running, add the folder it printed (`…\.config\opencode\oc-agy-acp\openchamber-quota`) in **Settings → Extensions** yourself. See [openchamber-quota](../openchamber-quota/README.md).
+
+## Add another Google account
+
+```bash
+oc-agy-acp add "Work"
+```
+
+Open the link it prints, sign in with that account, paste the code back, then restart OpenCode. See [Multiple accounts](./accounts.md).
+
+## Other ways to install
+
+### By hand
+
+Download `oc-agy-acp.zip` from the [latest release](https://github.com/ishrakr/oc-agy-acp/releases/latest), unpack its `oc-agy-acp` folder into `~/.config/opencode/`, and add it to the `plugins` list of your global `opencode.json`:
+
+```jsonc
+{
+  "plugins": ["./oc-agy-acp"]
+}
+```
+
+The path is relative to the config file. To pass options, such as a [sign-in method](./sign-in.md), use the object form:
+
+```jsonc
+{
+  "plugins": [
+    { "package": "./oc-agy-acp", "options": { "authMethod": "oauth-personal" } }
+  ]
+}
+```
+
+Run the command with `node ~/.config/opencode/oc-agy-acp/bin/oc-agy-acp.js list`.
+
+### With `opencode plugin add`
+
+On OpenCode builds that install Git plugins (the OpenCode CLI and Desktop), this works as well:
+
+```bash
+opencode plugin add github:ishrakr/oc-agy-acp
+opencode service restart
+```
+
+The OpenCode server bundled with OpenChamber can't load `github:` plugins; use the installer there.
+
+### From a clone, for development
+
+```bash
+git clone https://github.com/ishrakr/oc-agy-acp ~/.config/opencode/plugins/oc-agy-acp
+opencode service restart
+```
+
+The plugin loads from the committed `dist/` bundles, so a clone needs no build step. After changing `src/`, run `bun run build`; see [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+## When OpenCode can't find `agy`
 
 OpenCode Desktop started from a desktop menu often has no `~/.local/bin` or `/opt/homebrew/bin` in its `PATH`. The plugin looks in `PATH` and then in these places:
 
@@ -46,107 +129,24 @@ $env:AGY_BIN = "$env:LOCALAPPDATA\agy\bin\agy.exe"
 & $env:AGY_BIN --version
 ```
 
-## Install the plugin
-
-### From GitHub (recommended)
-
-```bash
-opencode plugin add github:ishrakr/oc-agy-acp
-opencode service restart
-```
-
-To pin a commit, add it after `#`:
-
-```bash
-opencode plugin add github:ishrakr/oc-agy-acp#beb8af1
-```
-
-This adds an entry to the `plugins` list of your global `opencode.json`:
-
-```jsonc
-{
-  "plugins": ["github:ishrakr/oc-agy-acp"]
-}
-```
-
-To pass options, such as a [sign-in method](./sign-in.md), use the object form instead:
-
-```jsonc
-{
-  "plugins": [
-    {
-      "package": "github:ishrakr/oc-agy-acp",
-      "options": { "authMethod": "oauth-personal" }
-    }
-  ]
-}
-```
-
-### From npm
-
-The package is published as `@ishrakr/oc-agy-acp` when a version tag is released. Once it is on npm:
-
-```bash
-opencode plugin add @ishrakr/oc-agy-acp
-opencode service restart
-```
-
-### From a local clone
-
-OpenCode loads plugins placed in `~/.config/opencode/plugins/`. Nothing needs building: the GUI bundle and the `oc-agy-acp` command are committed.
-
-```bash
-git clone https://github.com/ishrakr/oc-agy-acp ~/.config/opencode/plugins/oc-agy-acp
-opencode service restart
-```
-
-## Check that it works
-
-1. Restart OpenCode. In OpenCode Desktop, press `Ctrl+R` if it was already open.
-2. Open the model picker. **Antigravity (ACP)** lists the models your account may use. The list is read from `agy` in the background after OpenCode starts, so it can take a few seconds the first time.
-3. Pick a model. An **ACP** pill appears above the composer and goes from `Standby` to `Starting...` to `Connected`.
-4. Send a message.
-
-If the provider doesn't appear, see [Troubleshooting](./troubleshooting.md#no-antigravity-provider-in-the-model-picker).
-
-## The `oc-agy-acp` command
-
-The plugin ships `oc-agy-acp` for [account management](./accounts.md). Run it in any of these ways:
-
-```bash
-# Without installing anything
-npx --package=github:ishrakr/oc-agy-acp oc-agy-acp list
-
-# From a clone
-node /path/to/oc-agy-acp/bin/oc-agy-acp.js list
-
-# Installed globally, then just: oc-agy-acp list
-npm install -g github:ishrakr/oc-agy-acp
-```
-
 ## Updating
 
-Update the plugin:
-
-```bash
-opencode plugin update            # npm installs
-opencode plugin add github:ishrakr/oc-agy-acp   # GitHub installs: add it again
-opencode service restart
-```
-
-For a local clone, `git pull` in its folder and restart OpenCode.
-
-Update the Antigravity CLI with `agy update`. Antigravity sessions that are already running keep the old binary until OpenCode restarts them; `/agy-reset` restarts the current session's `agy`.
-
-## Optional: quota in OpenChamber
-
-If you use OpenChamber, add the quota extension to see each account's remaining quota. See [openchamber-quota](../openchamber-quota/README.md).
+Run the installer again. Update the Antigravity CLI with `agy update`; sessions that are already running keep the old binary until OpenCode restarts them, and `/agy-reset` restarts the current session's `agy`.
 
 ## Uninstalling
 
 ```bash
-opencode plugin remove github:ishrakr/oc-agy-acp
-opencode service restart
+oc-agy-acp disable   # removes the plugin from your global opencode.json
 ```
 
-The plugin's own files live in `~/.local/state/opencode-antigravity-acp/` (extra accounts, their logins, PDF copies). Remove extra accounts first with `oc-agy-acp remove <name>`, or delete that folder. Your normal `agy` login in `~/.gemini` is `agy`'s own and is left alone.
+Then delete the plugin folder (`~/.config/opencode/oc-agy-acp`) and the command (`%LOCALAPPDATA%\oc-agy-acp` on Windows, `~/.local/bin/oc-agy-acp` elsewhere), remove the quota extension in OpenChamber's **Settings → Extensions**, and restart OpenCode.
+
+The plugin's own files live in `~/.local/state/opencode-antigravity-acp/` (extra accounts, their logins, PDF copies). Remove extra accounts first with `oc-agy-acp remove <name>`, or delete that folder. Your normal `agy` login is `agy`'s own and is left alone.
+
+## Requirements
+
+| What | Version | Check |
+| :--- | :--- | :--- |
+| OpenCode (Desktop, CLI, server, or the one inside OpenChamber) | 2.3.2 or later | `opencode --version` |
+| Antigravity CLI (`agy`) | a current release | `agy --version` |
+| OpenChamber, for the quota extension | 2.6.0 or later | Settings → About |

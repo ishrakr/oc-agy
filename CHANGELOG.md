@@ -2,8 +2,13 @@
 
 Versions of the plugin (`package.json`). The OpenChamber quota extension has its own version, noted where it changed.
 
-## Unreleased
+## 0.8.0 (2026-12-16)
 
+- One-line installers for Windows (`install.ps1`) and macOS/Linux (`install.sh`). They download a release zip, turn the plugin on in the global `opencode.json`, add the `oc-agy-acp` command and, with OpenChamber running, add the quota extension. No Node.js, admin rights or build step is needed.
+- The plugin now loads from prebuilt JavaScript (`dist/server/`) with its dependencies bundled in. This fixes loading in OpenCode builds that only run plain JavaScript, such as the server inside OpenChamber, and removes the `@opencode/plugin` and `effect` peer dependencies.
+- Releases publish `oc-agy-acp.zip` and its SHA-256 checksum to GitHub Releases.
+- `oc-agy-acp enable` and `disable` turn the plugin on and off in OpenCode's global config.
+- Fixed `oc-agy-acp add` and `login` on Windows when the command runs on a runtime that doesn't pass the console to `agy`: the pasted code never reached it, so sign-in always ended with "no authorization code was entered".
 - Renamed the npm package to `@ishrakr/oc-agy-acp` and provider IDs to `oc-agy-acp` and `oc-agy-acp-<id>`. Select the corresponding provider for existing sessions that still use an old ID. Account sign-ins and session ownership are retained.
 - Renamed the accounts command to `oc-agy-acp`. Update scripts that invoke `agy-accounts`.
 - Bound sessions to the selected account across compaction, reset and restart. Disabled, signed-out and unknown providers no longer route to Main. Removed account IDs stay retired.

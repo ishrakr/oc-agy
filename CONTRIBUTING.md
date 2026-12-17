@@ -17,8 +17,7 @@ Thanks for your interest in contributing!
    ```bash
    bun run typecheck
    bun test
-   bun run build:gui
-   bun run build:cli
+   bun run build
    ```
 
 3. Test locally in OpenCode by placing or symlinking the repo into `~/.config/opencode/plugins/oc-agy-acp`, then running:
@@ -27,7 +26,7 @@ Thanks for your interest in contributing!
    opencode service restart
    ```
 
-   Rebuild and commit the bundles when their sources change: `bun run build:gui` for `src/gui.tsx` (`dist/gui-experimental.cjs`), `bun run build:cli` for `src/cli.ts`, `src/accounts.ts` or what they import (`bin/oc-agy-acp.js`), and `bun run build` in `openchamber-quota/` for the quota extension (`service/main.js`, `status/main.js`). CI fails when any of them is out of date.
+   OpenCode loads the committed `dist/` bundles, not `src/`, so run `bun run build` after every source change. Rebuild and commit the bundles when their sources change: `bun run build:server` for the plugin (`dist/server/`), `bun run build:gui` for `src/gui.tsx` (`dist/gui-experimental.cjs`), `bun run build:cli` for `src/cli.ts`, `src/accounts.ts` or what they import (`bin/oc-agy-acp.js`), and `bun run build` in `openchamber-quota/` for the quota extension (`service/main.js`, `status/main.js`). CI fails when any of them is out of date.
 
 4. For the quota extension, run its checks too:
 
@@ -54,13 +53,13 @@ Pull requests **must** preserve these core invariants:
 - **Fail-fast on upstream errors:** Do not add automatic retry loops on `429` / quota / permission errors, and never emit retryable stream errors on plugin unload.
 - **Zero overhead for non-ACP models:** Do not spawn `agy acp` or attach global SSE event streams for sessions on other OpenCode providers. The one exception is reading each signed-in account's model list at startup when its cached list is older than six hours.
 - **Follow Google's Antigravity Terms (section 6):** Run the unmodified `agy` through its supported interfaces only. Never read, copy or send its credentials, never bypass or patch its runtime or use it as a model backend for another agent loop, and never share or pool entitlements.
-- **Keep `dist/gui-experimental.cjs` updated:** OpenCode loads the prebuilt CommonJS GUI bundle directly.
+- **Keep `dist/` updated:** OpenCode loads the prebuilt server bundle (`dist/server/`) and CommonJS GUI bundle directly, and the installers ship only those. The server bundle must import nothing but `node:` built-ins, so it runs without `node_modules`.
 
 ## Submitting Changes
 
 1. Fork the repository and create a topic branch (`git checkout -b fix/my-change`).
 2. Add or update unit tests in `test/` for your changes.
-3. Ensure `bun run typecheck`, `bun test`, `bun run build:gui` and `bun run build:cli` all pass.
+3. Ensure `bun run typecheck`, `bun test` and `bun run build` all pass.
 4. Update the docs a user would read: the guide in `docs/` that covers the feature, and `CHANGELOG.md`.
 5. Open a pull request with a clear summary of what changed and how it was tested.
 
@@ -70,6 +69,6 @@ Releases publish to npm automatically — no tokens, no 2FA prompts:
 
 1. Bump the version in `package.json` and `src/acp-client.ts` (`clientInfo.version`) so both match, rebuild `bin/oc-agy-acp.js` (`bun run build:cli`), and add a `CHANGELOG.md` entry. Bump `openchamber-quota/package.json` too when the extension changed.
 2. Commit, then tag and push: `git tag vX.Y.Z && git push origin main vX.Y.Z` (the tag must equal `package.json` `version`, or CI fails loudly).
-3. The `publish` workflow runs `typecheck` + `test` + `build:gui` + `build:cli` and checks the committed bundles, then `npm publish --provenance` via OIDC trusted publishing.
+3. The `publish` workflow runs `typecheck` + `test` + `build` and checks the committed bundles, attaches `oc-agy-acp.zip` and its `.sha256` to a GitHub release (what `install.ps1` and `install.sh` download), then runs `npm publish --provenance` via OIDC trusted publishing.
 
 One-time setup (repo owner only): on npmjs.com, set up `@ishrakr/oc-agy-acp` to trust the publish workflow from `ishrakr/oc-agy-acp`. After that, publishing needs no stored secrets.

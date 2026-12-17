@@ -22,6 +22,7 @@ import {
   writeAccounts,
   type AntigravityAccount,
 } from "./accounts.js"
+import { disablePlugin, enablePlugin, openCodeConfigPath } from "./opencode-config.js"
 
 const USAGE = `Usage: oc-agy-acp <command>
 
@@ -32,6 +33,8 @@ const USAGE = `Usage: oc-agy-acp <command>
   logout <name>          Delete the account's saved Google login
   rename <name> <new>    Change the name OpenCode shows
   remove <name> [--yes]  Remove the account and delete its folder
+  enable [config]        Turn the installed plugin on in OpenCode's global config
+  disable [config]       Turn the plugin off in OpenCode's global config
 
 Your normal agy login stays the "Antigravity (ACP)" provider. Each account here
 adds a provider such as "Antigravity (Work)" with the models that account may use; pick its
@@ -50,17 +53,33 @@ function need(accounts: readonly AntigravityAccount[], query: string | undefined
   return account
 }
 
+/**
+ * The terminal's input for agy. Runtimes such as Electron's Node mode don't
+ * hand a Windows console to their children, so agy would never see the pasted
+ * code; opening the console itself does.
+ */
+function loginInput(): "inherit" | number {
+  if (process.platform !== "win32" || process.stdin.isTTY) return "inherit"
+  try {
+    return fs.openSync("\\\\.\\CONIN$", "r+")
+  } catch {
+    return "inherit"
+  }
+}
+
 /** agy's own sign-in: it prints a Google link and reads back the code you paste. */
 function runLogin(account: AntigravityAccount): Promise<boolean> {
   const home = prepareAccountHome(account.id)
   const binary = resolveAgyBinary()
   console.log(`Signing in "${account.name}". Open the link agy prints, sign in with the Google account for "${account.name}", then paste the code here.\n`)
+  const input = loginInput()
   return new Promise((resolve) => {
     const child = spawn(
       binary,
       ["acp", ...accountAgyArgs(home), "--login"],
-      { cwd: home, env: accountAgyEnv(home), stdio: "inherit" },
+      { cwd: home, env: accountAgyEnv(home), stdio: [input, "inherit", "inherit"] },
     )
+    if (typeof input === "number") child.on("close", () => fs.closeSync(input))
     child.on("error", (err) => {
       console.error(`Could not start agy (${binary}): ${err.message}. Install the Antigravity CLI or set AGY_BIN.`)
       resolve(false)
@@ -178,6 +197,13 @@ async function main(argv: readonly string[]): Promise<number> {
       save(accounts.filter((a) => a.id !== account.id))
       fs.rmSync(accountHome(account.id), { recursive: true, force: true })
       console.log(`Removed "${account.name}". Restart OpenCode; sessions that used it stay readable but can't continue.`)
+      return 0
+    }
+    case "enable":
+    case "disable": {
+      const file = args[0] ?? openCodeConfigPath()
+      const result = command === "enable" ? enablePlugin(file) : disablePlugin(file)
+      console.log(result.message)
       return 0
     }
     case "help":
