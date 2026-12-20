@@ -13,12 +13,20 @@ It never reads Antigravity's stored credentials, never calls Google's HTTP endpo
 
 ## Antigravity is the agent
 
-- **OpenCode's agent stays out.** OpenCode's system prompt, agents, skills and tools never reach `agy`. The plugin clears the system prompt and removes every tool except OpenCode's `question` tool, which is only used to show `agy`'s questions. No MCP servers are attached to `agy`'s sessions.
+- **Host integration.** The plugin clears OpenCode's system prompt and retains only the host's `question` and `subagent` tools when available. No MCP servers or OpenCode tool schemas are attached to `agy`'s sessions.
 - **`agy` uses its own setup:** its tools, rules (`AGENTS.md`, `GEMINI.md`), skills, MCP servers and settings, as in the terminal.
-- **Only your message is sent.** Each normal turn sends your latest message and its attachments. Antigravity keeps the conversation. When `agy` advertises `session/resume`, the plugin can reconnect to it without replaying earlier turns.
+- **Conversation history.** Each normal turn sends your latest message and its attachments with a short delegation instruction. Antigravity keeps the conversation. When `agy` advertises `session/resume`, the plugin can reconnect to it without replaying earlier turns.
 - **Rewinds start over.** After a revert, undo or edit in OpenCode, the next turn starts a new Antigravity session and gives it the conversation you kept, once.
 - **One Antigravity provider per session.** The first interactive request binds the session to that account. The plugin refuses other providers' conversations. Other OpenCode providers decide independently what history they accept.
 - **OpenCode doesn't add work.** OpenCode's compaction, title and other background requests are not sent to `agy`. When you ask for a compaction (`/compact`), the plugin runs `agy`'s own `/compact` instead of OpenCode's summary request; an automatic compaction leaves `agy` alone. The only work the plugin starts on its own is reading each signed-in account's model list (at startup when the saved list is older than six hours, and on `/agy-reload`), through `agy`'s own `session/new`.
+
+## Delegation
+
+The plugin supplies a fresh request prefix for each top-level turn where OpenCode offers `subagent`. A complete, validated final response with this prefix can request up to three OpenCode calls in one batch. This is a batch limit; OpenCode manages running children. Each child has its own session. Use an exact model ID to choose a provider. A child using an Antigravity model has its own ACP conversation and account binding. The bridge disables further delegation from these children.
+
+OpenCode handles permissions, launches, child IDs, follow-ups and background completion. The plugin sends matching launch receipts or errors to the parent as tool data. A receipt only confirms dispatch. A plugin reload loses pending receipt IDs. The model must follow the request format; malformed or interrupted requests do not launch workers.
+
+The plugin adds a private `--add-dir` workspace containing a `PreToolUse` deny hook for internal agent tools. It also rejects internal agent permission requests and cancels the turn on an internal delegation notification. The hook depends on the installed CLI loading workspace customizations; [Antigravity hooks](https://antigravity.google/docs/hooks) fail open on execution errors. Notifications can arrive after execution starts. This is not a sandbox or a guarantee against arbitrary commands launching other programs.
 
 ## Process lifecycle
 
@@ -30,7 +38,7 @@ It never reads Antigravity's stored credentials, never calls Google's HTTP endpo
 ## Safeguards
 
 1. **No token extraction or spoofing.** The plugin never reads `agy`'s credential storage or changes its headers or binary.
-2. **Nothing from OpenCode's agent.** No system prompt, no tools but `question`, no MCP servers, no `appendSystemPrompt`.
+2. **Limited host integration.** No OpenCode system prompt, no tools except the two host bridges, no MCP servers, no `appendSystemPrompt`.
 3. **No replay.** Only the latest message is sent. A session with another model's or account's replies is refused, not handed over.
 4. **Fail fast.** A quota error stops the turn and pauses that model group for 60 seconds; a permission error stops `agy` and pauses every model of that account. Pauses survive a restart, and an automatic replay after a server restart is skipped. Nothing retries.
 5. **Selected sign-in only.** Exactly the [method you chose](./sign-in.md); ambient Google credentials are removed from `agy`'s environment.

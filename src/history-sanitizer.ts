@@ -214,6 +214,7 @@ function mergeAdjacentTextParts(parts: any[]): any[] {
 export function extractToolResultsFromPrompt(
   prompt: LanguageModelV3Prompt,
   expectedCallIds: ReadonlySet<string>,
+  toolName = "question",
 ): Map<string, { text: string; isError: boolean }> {
   const results = new Map<string, { text: string; isError: boolean }>()
   for (let i = prompt.length - 1; i >= 0; i--) {
@@ -221,7 +222,7 @@ export function extractToolResultsFromPrompt(
     if (msg.role === "user") break
     if (msg.role !== "tool" && msg.role !== "assistant") continue
     for (const part of msg.content) {
-      if (part.type !== "tool-result" || part.toolName !== "question") continue
+      if (part.type !== "tool-result" || part.toolName !== toolName) continue
       if (!expectedCallIds.has(part.toolCallId) || results.has(part.toolCallId)) continue
       results.set(part.toolCallId, formatToolResultOutput(part.output))
     }

@@ -7,7 +7,8 @@ Use **Google Antigravity** as the agent inside **OpenCode** (Desktop, CLI and Op
 
 ## Features
 
-- **Antigravity as the agent.** `agy` runs its own tools, rules, skills and MCP servers, exactly as in the terminal. OpenCode is the UI.
+- **Antigravity as the agent.** `agy` runs its own tools, rules, skills and MCP servers. Delegation goes through OpenCode's native `subagent` tool when available.
+- **OpenCode child sessions.** Ask for a `general` or `explore` worker. To select another provider, give its exact `provider/model#variant` ID. See [delegation and limits](./docs/how-it-works.md#delegation).
 - **Native-looking tool calls.** Edits show as diffs, commands as output and exit code, reads with their folder, in both OpenCode and OpenChamber.
 - **Questions and approvals** go through OpenCode's question and permission prompts, with four approval modes (Auto, Accept edits, Ask, Plan).
 - **Several Google accounts side by side.** Each account is its own provider, such as **Antigravity (Work)**, with its own login and model list. You pick the account; nothing rotates.

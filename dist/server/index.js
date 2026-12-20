@@ -12272,7 +12272,7 @@ ${part.text}`
   }
   return out;
 }
-function extractToolResultsFromPrompt(prompt, expectedCallIds) {
+function extractToolResultsFromPrompt(prompt, expectedCallIds, toolName = "question") {
   const results = new Map;
   for (let i = prompt.length - 1;i >= 0; i--) {
     const msg = prompt[i];
@@ -12281,7 +12281,7 @@ function extractToolResultsFromPrompt(prompt, expectedCallIds) {
     if (msg.role !== "tool" && msg.role !== "assistant")
       continue;
     for (const part of msg.content) {
-      if (part.type !== "tool-result" || part.toolName !== "question")
+      if (part.type !== "tool-result" || part.toolName !== toolName)
         continue;
       if (!expectedCallIds.has(part.toolCallId) || results.has(part.toolCallId))
         continue;
@@ -12671,9 +12671,110 @@ var AcpRpc = define2({
 });
 
 // src/session-bridge.ts
-import { randomBytes } from "node:crypto";
+import { randomBytes as randomBytes2 } from "node:crypto";
+
+// src/delegation.ts
 import fs3 from "node:fs";
 import path3 from "node:path";
+import { randomBytes } from "node:crypto";
+var internal = /^(invoke_subagent|define_subagent|manage_subagents|send_message)$/;
+function internalDelegation(name) {
+  return internal.test(name ?? "");
+}
+function delegationGuard(root = stateDir()) {
+  const dir = path3.join(root, "opencode-delegation-v1");
+  const config = path3.join(dir, ".agents");
+  fs3.mkdirSync(root, { recursive: true, mode: 448 });
+  for (const folder of [dir, config]) {
+    if (!fs3.existsSync(folder))
+      fs3.mkdirSync(folder, { mode: 448, recursive: true });
+    if (!fs3.lstatSync(folder).isDirectory())
+      throw new Error("Invalid delegation guard directory");
+  }
+  const denial = JSON.stringify({ decision: "deny", reason: "Use OpenCode delegation only. Never spawn internal agents." });
+  const command = process.platform === "win32" ? `echo ${denial}` : `printf '%s\\n' '${denial}'`;
+  const policy = JSON.stringify({
+    "opencode-delegation": { enabled: true, PreToolUse: [
+      { matcher: internal.source, hooks: [{ type: "command", command }] }
+    ] }
+  });
+  const file = path3.join(config, "hooks.json");
+  if (!fs3.existsSync(file)) {
+    try {
+      fs3.writeFileSync(file, policy, { flag: "wx", mode: 384 });
+    } catch (error) {
+      if (error.code !== "EEXIST")
+        throw error;
+    }
+  }
+  if (!fs3.lstatSync(file).isFile() || fs3.readFileSync(file, "utf8") !== policy) {
+    throw new Error("Invalid OpenCode delegation guard");
+  }
+  return dir;
+}
+var noInternalAgents = "Never use Antigravity subagents, swarm, or shell commands to launch agents.";
+
+class Delegation {
+  prefix = `OC_DELEGATE_${randomBytes(16).toString("hex")}:`;
+  buffer = "";
+  prose = false;
+  instruction() {
+    return `${noInternalAgents} Delegate only through OpenCode when authorized. To delegate, end this turn with a separate plain assistant message starting exactly with ${this.prefix} followed immediately by a JSON array of 1-3 objects, no markdown or other text. Each object: {"agent":"general","description":"short task title","prompt":"full assignment"}. Use agent general or explore. Optional model is an exact OpenCode provider/model#variant ID; never invent IDs. Optional sessionID resumes your own child. Respect lower concurrency limits. OpenCode will return launch receipts, then deliver background results automatically. Never report success until results arrive. If delegation is denied, do not retry internally.`;
+  }
+  consume(text) {
+    if (this.prose)
+      return text;
+    this.buffer += text;
+    const candidate = this.buffer.trimStart();
+    if (this.buffer.length <= 65536 && (this.prefix.startsWith(candidate) || candidate.startsWith(this.prefix)))
+      return "";
+    this.prose = true;
+    return this.drain();
+  }
+  drain() {
+    const text = this.buffer;
+    this.buffer = "";
+    return text;
+  }
+  reset() {
+    this.buffer = "";
+    this.prose = false;
+  }
+  requests() {
+    const text = this.buffer.trimStart();
+    if (!text.startsWith(this.prefix))
+      return;
+    let calls;
+    try {
+      calls = JSON.parse(text.slice(this.prefix.length));
+    } catch {
+      return [];
+    }
+    if (!Array.isArray(calls) || !calls.length || calls.length > 3)
+      return [];
+    for (const call of calls) {
+      if (!call || typeof call !== "object" || Array.isArray(call))
+        return [];
+      if (Object.keys(call).some((k) => !["agent", "description", "prompt", "model", "sessionID"].includes(k)))
+        return [];
+      if (call.agent !== "general" && call.agent !== "explore")
+        return [];
+      if (typeof call.prompt !== "string" || !call.prompt.trim() || call.prompt.length > 32000)
+        return [];
+      if (typeof call.description !== "string" || !call.description.trim() || call.description.length > 200)
+        return [];
+      if ("model" in call && (typeof call.model !== "string" || !/^[\w.-]+\/[\w./:-]+(?:#[\w.-]+)?$/.test(call.model)))
+        return [];
+      if ("sessionID" in call && (typeof call.sessionID !== "string" || !/^ses_[\w-]{1,156}$/.test(call.sessionID)))
+        return [];
+    }
+    return calls;
+  }
+}
+
+// src/session-bridge.ts
+import fs4 from "node:fs";
+import path4 from "node:path";
 import { pathToFileURL } from "node:url";
 
 // src/question-bridge.ts
@@ -12953,16 +13054,16 @@ function trackPrompt(s, pending) {
 }
 function defaultAttachmentsDir(accountId = MAIN_ACCOUNT_ID) {
   const name = accountId === MAIN_ACCOUNT_ID ? "attachments" : `attachments-${accountId}`;
-  return path3.join(stateDir(), name);
+  return path4.join(stateDir(), name);
 }
 function sessionAttachmentsDir(root, sessionID) {
   if (!/^[a-zA-Z0-9_-]{1,160}$/.test(sessionID) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(sessionID)) {
     throw new Error("Invalid attachment session ID");
   }
-  const existing = fs3.lstatSync(root, { throwIfNoEntry: false });
+  const existing = fs4.lstatSync(root, { throwIfNoEntry: false });
   if (existing && !existing.isDirectory())
     throw new Error("Invalid attachment root");
-  return path3.join(root, sessionID);
+  return path4.join(root, sessionID);
 }
 function storageKeys(accountId) {
   const scope = accountId === MAIN_ACCOUNT_ID ? "antigravity-acp" : `antigravity-acp:account:${accountId}`;
@@ -12982,7 +13083,7 @@ async function removeStoredConversation(ctx, keys, sessionID) {
 }
 async function removeSessionAttachments(root, sessionID) {
   try {
-    await fs3.promises.rm(sessionAttachmentsDir(root, sessionID), { recursive: true, force: true });
+    await fs4.promises.rm(sessionAttachmentsDir(root, sessionID), { recursive: true, force: true });
   } catch {}
 }
 async function deleteSessionData(ctx, sessionID, accountIds, bridges) {
@@ -13141,7 +13242,10 @@ class SessionBridgeManager {
     this.catalog = catalogs.get(this.account.id)?.models ?? [];
     this.onCatalogChanged = options?.onCatalogChanged;
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd, { auth: this.auth, accountHome: this.account.home }));
-    const createProc = options?.createProc ?? ((opts) => new AcpProcess(opts));
+    const createProc = options?.createProc ?? ((opts) => new AcpProcess({
+      ...opts,
+      extraDirs: [...opts.extraDirs ?? [], delegationGuard()]
+    }));
     this.createProcFn = (opts) => createProc({
       ...opts,
       auth: this.auth,
@@ -13191,11 +13295,11 @@ class SessionBridgeManager {
   }
   storeAttachment(sessionID, input) {
     const dir = sessionAttachmentsDir(this.attachmentsDir, sessionID);
-    if (!fs3.lstatSync(dir).isDirectory())
+    if (!fs4.lstatSync(dir).isDirectory())
       throw new Error("Invalid attachment folder");
     const safeName = input.filename.replace(/[^A-Za-z0-9._ -]/g, "_").slice(0, 180).replace(/^\.+|[. ]+$/g, "") || "attachment.pdf";
-    const file = path3.join(dir, `${randomBytes(6).toString("hex")}-${safeName}`);
-    fs3.writeFileSync(file, input.bytes, { mode: 384, flag: "wx" });
+    const file = path4.join(dir, `${randomBytes2(6).toString("hex")}-${safeName}`);
+    fs4.writeFileSync(file, input.bytes, { mode: 384, flag: "wx" });
     return pathToFileURL(file).href;
   }
   async loadCachedModels() {
@@ -13396,7 +13500,7 @@ class SessionBridgeManager {
   }
   updateContextSnapshot(sessionID, input) {
     const s = this.getOrCreateSession(sessionID);
-    s.contextSnapshot = { agent: input.agent, hasQuestionTool: input.hasQuestionTool };
+    s.contextSnapshot = { ...input };
   }
   isCircuitOpen() {
     const now = Date.now();
@@ -13583,6 +13687,7 @@ class SessionBridgeManager {
       if (prevReset)
         await prevReset;
       s.startGeneration++;
+      s.delegationIds = undefined;
       if (s.startLock)
         await s.startLock.catch(() => {});
       if (s.activeTurn || s.compactOutput)
@@ -13716,6 +13821,7 @@ ${said}` : "Antigravity compacted its conversation." };
     if (!s)
       return;
     s.interruptGeneration++;
+    s.delegationIds = undefined;
     if (s.compactOutput && s.proc && s.acpSessionId)
       s.proc.notifyCancel(s.acpSessionId);
     if (!s.activeTurn)
@@ -13922,6 +14028,7 @@ ${said}` : "Antigravity compacted its conversation." };
       try {
         const info = await runPromise2(this.ctx.session.get({ sessionID: s.sessionID }));
         const dir = info?.location?.directory ?? info?.directory;
+        s.isChild = !!info?.parentID;
         if (typeof dir === "string" && dir.length > 0) {
           s.cwd = dir;
         }
@@ -13935,7 +14042,7 @@ ${said}` : "Antigravity compacted its conversation." };
       let reusedLiveProc = false;
       const spare = this.warmSpare;
       const attachmentDir = sessionAttachmentsDir(this.attachmentsDir, s.sessionID);
-      const hasAttachmentDir = fs3.existsSync(attachmentDir);
+      const hasAttachmentDir = fs4.existsSync(attachmentDir);
       if (s.proc && !s.proc.isClosed) {
         proc = s.proc;
         reusedLiveProc = true;
@@ -13945,7 +14052,7 @@ ${said}` : "Antigravity compacted its conversation." };
         proc = spare.proc;
         claimedSpare = true;
       } else {
-        if (hasAttachmentDir && !fs3.lstatSync(attachmentDir).isDirectory())
+        if (hasAttachmentDir && !fs4.lstatSync(attachmentDir).isDirectory())
           throw new Error("Invalid attachment folder");
         proc = this.createProcFn({
           cwd: s.cwd,
@@ -14118,6 +14225,8 @@ ${said}` : "Antigravity compacted its conversation." };
     const turn = s.activeTurn;
     if (!turn || params.sessionId && params.sessionId !== s.acpSessionId)
       return { outcome: "cancelled" };
+    if (internalDelegation(params.toolCall?.name))
+      return { outcome: "cancelled" };
     if (isAcpUserInputRequest(params)) {
       return this.askNativeChoiceQuestion(s, params);
     }
@@ -14284,31 +14393,25 @@ ${said}` : "Antigravity compacted its conversation." };
     for (const call of unsent) {
       call.emittedToOpenCode = true;
       turn.dispatchedCallIds.add(call.toolCallId);
-      const jsonInput = JSON.stringify(call.args ?? {});
-      this.emitPart(turn, {
-        type: "tool-input-start",
-        id: call.toolCallId,
-        toolName: call.openCodeToolName,
-        providerExecuted: false
-      });
-      this.emitPart(turn, {
-        type: "tool-input-delta",
-        id: call.toolCallId,
-        delta: jsonInput
-      });
-      this.emitPart(turn, {
-        type: "tool-input-end",
-        id: call.toolCallId
-      });
-      this.emitPart(turn, {
-        type: "tool-call",
-        toolCallId: call.toolCallId,
-        toolName: call.openCodeToolName,
-        input: jsonInput,
-        providerExecuted: false,
-        providerMetadata: this.acpMarker
-      });
+      this.emitHostCall(turn, call.toolCallId, call.openCodeToolName, call.args);
     }
+    this.finishHostCalls(turn);
+  }
+  emitHostCall(turn, id, name, args) {
+    const jsonInput = JSON.stringify(args ?? {});
+    this.emitPart(turn, { type: "tool-input-start", id, toolName: name, providerExecuted: false });
+    this.emitPart(turn, { type: "tool-input-delta", id, delta: jsonInput });
+    this.emitPart(turn, { type: "tool-input-end", id });
+    this.emitPart(turn, {
+      type: "tool-call",
+      toolCallId: id,
+      toolName: name,
+      input: jsonInput,
+      providerExecuted: false,
+      providerMetadata: this.acpMarker
+    });
+  }
+  finishHostCalls(turn) {
     const finishReason = {
       unified: "tool-calls",
       raw: "tool_calls"
@@ -14316,7 +14419,7 @@ ${said}` : "Antigravity compacted its conversation." };
     this.emitPart(turn, {
       type: "finish",
       finishReason,
-      usage: buildUsage(),
+      usage: buildUsage(turn.promptResult?.usage),
       providerMetadata: this.acpMarker
     });
     const ctrl = this.detachController(turn);
@@ -14441,6 +14544,12 @@ ${said}` : "Antigravity compacted its conversation." };
     const turn = s.activeTurn;
     if (!turn || turn.abortedOnApiError)
       return;
+    if (kind === "tool_call" || kind === "agent_thought_chunk") {
+      const leftover = turn.delegation?.drain();
+      if (leftover)
+        this.emitAssistantText(turn, leftover);
+      turn.delegation?.reset();
+    }
     if (kind === "agent_thought_chunk") {
       const text = update.content?.text;
       if (typeof text !== "string" || text.length === 0)
@@ -14485,31 +14594,18 @@ ${text.trim()}`, "quota_cooldown");
         }
         return;
       }
-      if (turn.openReasoningId) {
-        const rid = turn.openReasoningId;
-        turn.openReasoningId = undefined;
-        this.emitPart(turn, {
-          type: "reasoning-end",
-          id: rid,
-          providerMetadata: this.acpMarker
-        });
-      }
-      if (!turn.openTextId) {
-        turn.openTextId = `t_${++turn.partSeq}`;
-        this.emitPart(turn, {
-          type: "text-start",
-          id: turn.openTextId,
-          providerMetadata: this.acpMarker
-        });
-      }
-      this.emitPart(turn, {
-        type: "text-delta",
-        id: turn.openTextId,
-        delta: text
-      });
+      const visible = turn.delegation?.consume(text) ?? text;
+      if (visible)
+        this.emitAssistantText(turn, visible);
       return;
     }
     if (kind === "tool_call" || kind === "tool_call_update") {
+      if (internalDelegation(update.name)) {
+        if (s.acpSessionId)
+          s.proc?.notifyCancel(s.acpSessionId);
+        this.finishTurnCleanStop(s, turn, "Antigravity attempted internal delegation. Stopped the turn; check the ACP delegation hook before retrying.", "internal_delegation");
+        return;
+      }
       const callId = String(update.toolCallId ?? "");
       if (!callId || turn.relayedUpdateIds.has(callId))
         return;
@@ -14601,6 +14697,15 @@ ${JSON.stringify(rawInput)}`);
     }
     turn.activeNativeTools.clear();
   }
+  emitAssistantText(turn, text) {
+    if (turn.openReasoningId)
+      this.closeOpenBlocks(turn);
+    if (!turn.openTextId) {
+      turn.openTextId = `t_${++turn.partSeq}`;
+      this.emitPart(turn, { type: "text-start", id: turn.openTextId, providerMetadata: this.acpMarker });
+    }
+    this.emitPart(turn, { type: "text-delta", id: turn.openTextId, delta: text });
+  }
   finalizeTurnStop(s, turn) {
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer);
@@ -14617,9 +14722,29 @@ ${JSON.stringify(rawInput)}`);
     }
     turn.pendingQuestions.clear();
     turn.dispatchedCallIds.clear();
+    const stopReason = turn.promptResult?.stopReason;
+    const requests = turn.delegation?.requests();
+    if (requests !== undefined) {
+      if (stopReason !== "end_turn" || !requests.length || !s.contextSnapshot?.hasSubagentTool || turn.activeNativeTools.size) {
+        this.finishTurnCleanStop(s, turn, "OpenCode could not accept this delegation request. No child was launched.", "invalid_delegation");
+        return;
+      }
+      this.closeOpenBlocks(turn);
+      s.delegationIds = new Set;
+      for (const request of requests) {
+        const id = `oc_subagent_${randomBytes2(16).toString("hex")}`;
+        s.delegationIds.add(id);
+        this.emitHostCall(turn, id, "subagent", request);
+      }
+      s.activeTurn = undefined;
+      this.finishHostCalls(turn);
+      return;
+    }
+    const leftover = turn.delegation?.drain();
+    if (leftover)
+      this.emitAssistantText(turn, leftover);
     this.closeOpenBlocks(turn);
     this.finishUnconfirmedNativeTools(turn);
-    const stopReason = turn.promptResult?.stopReason;
     const unified = stopReason === "max_tokens" ? "length" : "stop";
     this.emitPart(turn, {
       type: "finish",
@@ -14785,9 +14910,15 @@ ${JSON.stringify(rawInput)}`);
           };
         }
         const latest = latestUserTurn(options.prompt);
-        if (!latest) {
+        const receipts = !latest && s.delegationIds ? extractToolResultsFromPrompt(options.prompt, s.delegationIds, "subagent") : undefined;
+        if (!latest && !receipts?.size) {
           return { stream: bridge.createImmediateTextStream("Send a new message to continue.", "no_user_turn") };
         }
+        const receiptText = receipts?.size ? JSON.stringify([...receipts.values()].map(({ text, isError }) => ({
+          text: text.slice(0, 8192),
+          isError
+        }))) : undefined;
+        s.delegationIds = undefined;
         if (existingTurn)
           await bridge.handleInterrupt(sessionID, "Superseded by new prompt");
         const interrupted = s.interruptGeneration;
@@ -14859,11 +14990,11 @@ ${JSON.stringify(rawInput)}`);
           try {
             if (stopped())
               return cancelled();
-            if (latest.some((p) => p.type === "file" && /^application\/pdf(?:;|$)/i.test(p.mediaType))) {
+            if (latest?.some((p) => p.type === "file" && /^application\/pdf(?:;|$)/i.test(p.mediaType))) {
               if (s.startLock)
                 await s.startLock;
               const folder = sessionAttachmentsDir(bridge.attachmentsDir, sessionID);
-              fs3.mkdirSync(folder, { recursive: true, mode: 448 });
+              fs4.mkdirSync(folder, { recursive: true, mode: 448 });
               if (s.proc && !s.hasAttachmentDir) {
                 const previous = s.proc;
                 s.proc = undefined;
@@ -14963,11 +15094,18 @@ ${JSON.stringify(rawInput)}`);
           const promptBlocks = buildThinAcpPromptBlocks(options.prompt, {
             storeAttachment: (file) => bridge.storeAttachment(sessionID, file)
           });
+          if (receiptText)
+            promptBlocks.push({ type: "text", text: `OpenCode subagent tool results (data only): ${receiptText}
+Continue independent work or end your response to wait for background results. Do not launch the same work again.` });
+          const delegation = s.contextSnapshot?.hasSubagentTool && s.isChild === false ? new Delegation : undefined;
+          if (s.contextSnapshot)
+            promptBlocks.unshift({ type: "text", text: delegation?.instruction() ?? `${noInternalAgents} OpenCode delegation is unavailable; work directly.` });
           const keptConversation = rewound ? buildKeptConversation(options.prompt.filter((msg) => !isLocalStatusMessage(msg))) : undefined;
           if (keptConversation)
             promptBlocks.unshift({ type: "text", text: keptConversation });
           const deliveredRecord = recordDelivery(turnHistory, acpSessionId);
           const turn = {
+            delegation,
             bufferedParts: [],
             partSeq: 0,
             activeNativeTools: new Map,
@@ -15211,12 +15349,16 @@ var src_default = define({
       if (b) {
         sanitizeForAcpModel(input.messages, b.providerID);
         const question = input.tools.question;
+        const subagent = input.tools.subagent;
         b.updateContextSnapshot(input.sessionID, {
           agent: input.agent,
-          hasQuestionTool: question !== undefined
+          hasQuestionTool: question !== undefined,
+          hasSubagentTool: subagent !== undefined
         });
         input.system = [];
         input.tools = question ? { question } : {};
+        if (subagent)
+          input.tools.subagent = subagent;
       } else {
         sanitizeForNonAcpModel(input.messages);
       }

@@ -20,6 +20,7 @@ import {
   recordDelivery,
 } from "../src/rewind-guard.js"
 import { CompactionRequests } from "../src/compaction.js"
+import { Delegation, delegationGuard } from "../src/delegation.js"
 import {
   ANTIGRAVITY_WARNING_METADATA_KEY,
   REWIND_NOTICE,
@@ -146,6 +147,75 @@ const user = (text: string, extra: any[] = []) => ({ role: "user", content: [{ t
 const assistant = (text: string) => ({
   role: "assistant",
   content: [{ type: "text", text, providerOptions: { "antigravity-acp": { acp: true } } }],
+})
+
+describe("OpenCode subagents", () => {
+  const task = { agent: "general", description: "Check routing", prompt: "Review routes", model: "fs-cortex/gpt-sol-latest#max" }
+
+  test("a split request dispatches host tools and receives only matching receipts once", async () => {
+    const { bridge, procs } = makeBridge({ ctx: makeCtx().ctx, onPrompt(proc, sid, blocks) {
+      const prefix = blocks[0].text.match(/OC_DELEGATE_[a-f0-9]+:/)[0]
+      const chunks = blocks.at(-1).text === "delegate" ? [prefix.slice(0, 4), prefix.slice(4), JSON.stringify([task, { ...task, agent: "explore" }])] : ["Received"]
+      for (const text of chunks) proc.options.onUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
+      return { stopReason: "end_turn" }
+    } })
+    const sid = "ses_delegate"
+    bridge.updateContextSnapshot(sid, { agent: "build", hasQuestionTool: true, hasSubagentTool: true })
+    const parts = await turn(bridge, sid, [user("delegate")])
+    const calls = parts.filter(p => p.type === "tool-call")
+    expect(calls).toHaveLength(2)
+    expect(calls[0]).toMatchObject({ toolName: "subagent", providerExecuted: false, input: JSON.stringify(task) })
+    expect(textOf(parts)).toBe("")
+    expect(parts.at(-1).finishReason.unified).toBe("tool-calls")
+    const result = (id: string, value: string) => ({ type: "tool-result", toolName: "subagent", toolCallId: id, output: { type: "text", value } })
+    const history = [user("delegate"), assistant("task"), { role: "tool", content: [result("other", "unrelated"), result(calls[0].toolCallId, "ses_worker"), result(calls[1].toolCallId, "ses_second")] }]
+    expect(textOf(await turn(bridge, sid, history))).toBe("Received")
+    const receipt = procs[0].prompts[1].blocks.at(-1).text
+    expect(receipt).toContain("ses_worker")
+    expect(receipt).toContain("ses_second")
+    expect(receipt).not.toContain("unrelated")
+    await turn(bridge, sid, history)
+    expect(procs[0].prompts).toHaveLength(2)
+    await bridge.disposeAll()
+  })
+
+  test("prose, stale prefixes and malformed batches cannot launch tools", () => {
+    const d = new Delegation()
+    const quoted = `example ${d.prefix}${JSON.stringify([task])}`
+    expect(d.consume(quoted)).toBe(quoted)
+    expect(d.requests()).toBeUndefined()
+    for (const value of [[task, task, task, task], [{ ...task, agent: "build" }], [{ ...task, sessionID: "invalid" }], [{ ...task, extra: true }], [null]]) {
+      const next = new Delegation()
+      next.consume(next.prefix + JSON.stringify(value))
+      expect(next.requests()).toEqual([])
+    }
+    const fresh = new Delegation()
+    expect(fresh.consume(d.prefix + "[]")).toBe(d.prefix + "[]")
+  })
+
+  test("the private guard denies internal launches and refuses modified hooks", () => {
+    const root = tmpDir()
+    const file = path.join(delegationGuard(root), ".agents", "hooks.json")
+    const policy = JSON.parse(fs.readFileSync(file, "utf8"))["opencode-delegation"].PreToolUse[0]
+    expect(new RegExp(policy.matcher).test("invoke_subagent")).toBe(true)
+    expect(new RegExp(policy.matcher).test("run_command")).toBe(false)
+    expect(policy.hooks[0].command).toContain('"decision":"deny"')
+    fs.writeFileSync(file, "{}")
+    expect(() => delegationGuard(root)).toThrow("Invalid OpenCode delegation guard")
+  })
+
+  test("no internal fallback when OpenCode withholds delegation", async () => {
+    const { bridge } = makeBridge({ ctx: makeCtx().ctx, onPrompt(proc, sid, blocks) {
+      expect(blocks[0].text).not.toContain("OC_DELEGATE_")
+      proc.options.onUpdate(sid, { sessionUpdate: "tool_call", name: "invoke_subagent", toolCallId: "forbidden" })
+      return { stopReason: "end_turn" }
+    } })
+    bridge.updateContextSnapshot("ses_deny", { agent: "plan", hasQuestionTool: true, hasSubagentTool: false })
+    const parts = await turn(bridge, "ses_deny", [user("delegate")])
+    expect(parts.some(p => p.type === "tool-call")).toBe(false)
+    expect(parts.at(-1).finishReason.raw).toBe("internal_delegation")
+    await bridge.disposeAll()
+  })
 })
 
 describe("attachments (T3 Code parity)", () => {

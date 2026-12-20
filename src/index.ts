@@ -230,21 +230,23 @@ export default Plugin.define({
         )
       }
 
-      // Antigravity is the agent: OpenCode's system prompt and tools never
-      // reach agy. Only OpenCode's `question` tool stays, so a question agy
-      // asks can be shown to the user and answered.
+      // Retain only host tools supported by the bridge, subject to OpenCode's
+      // agent permissions. Never manufacture a tool the host withheld.
       yield* ctx.session.hook("context", (input) =>
         Effect.sync(() => {
           const b = bridgeFor(input.model.providerID)
           if (b) {
             sanitizeForAcpModel(input.messages as any[], b.providerID)
             const question = input.tools.question
+            const subagent = input.tools.subagent
             b.updateContextSnapshot(input.sessionID, {
               agent: input.agent,
               hasQuestionTool: question !== undefined,
+              hasSubagentTool: subagent !== undefined,
             })
             input.system = []
             input.tools = question ? { question } : {}
+            if (subagent) input.tools.subagent = subagent
           } else {
             sanitizeForNonAcpModel(input.messages as any[])
           }

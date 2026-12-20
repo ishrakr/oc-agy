@@ -15,6 +15,7 @@ src/
 ├── rewind-guard.ts      Detects reverts and edits in OpenCode's history
 ├── compaction.ts        Tells a /compact the user asked for from an automatic compaction
 ├── question-bridge.ts   agy questions and choice prompts → OpenCode's question tool
+├── delegation.ts        Per-turn OpenCode child requests and agy internal agent deny hook
 ├── tool-display.ts      agy tool calls → OpenCode-shaped tool parts (read, edit, shell, ...)
 ├── rpc.ts               RPC contract between the plugin and the GUI
 ├── gui.tsx              The ACP pill, popover and slash commands (gui-experimental)
@@ -32,10 +33,10 @@ test/                    Bun tests: plugin, accounts, parity with T3 Code's beha
 ## How a turn flows
 
 1. **`index.ts`** registers one provider per account (`oc-agy-acp`, `oc-agy-acp-<id>`), each with its own `SessionBridgeManager`, and the AI SDK `sdk`/`language` hooks that return the bridge's language model.
-2. The **`context` hook** clears OpenCode's system prompt and tools (keeping only `question`) for Antigravity models, and runs the history sanitizer.
+2. The **`context` hook** clears OpenCode's system prompt and tools (keeping only `question` and `subagent` when available) for Antigravity models, and runs the history sanitizer.
 3. The **`model.request` hook** passes the OpenCode session ID, request kind and selected variant as headers to the language model.
 4. **`SessionBridgeManager.doStream`** requires a primary request and session ID, handles pending question answers, checks the latest user turn, provider markers and the persisted account binding, and resolves the model and effort against the account's catalog.
-5. It reuses or starts an **`AcpProcess`** (`acp-client.ts`), then `session/new` or `session/resume`, sets the mode, model and thought level, and sends the latest user message with `session/prompt`.
+5. It reuses or starts an **`AcpProcess`** (`acp-client.ts`), then `session/new` or `session/resume`, sets the mode, model and thought level, and sends the latest user message or matched delegation receipts with a [delegation instruction](./how-it-works.md#delegation). Only a validated final delegation response emits native `subagent` calls.
 6. If **`rewind-guard.ts`** finds the history no longer matches what `agy` received, a fresh `agy` session gets the kept conversation once.
 7. `session/update` notifications stream back as text, reasoning and tool parts (`tool-display.ts`); permission requests go through OpenCode's permission service or, for questions, `question-bridge.ts`.
 8. Quota and permission errors trip the circuit breaker (per account, per model group) and end the turn.

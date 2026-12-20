@@ -8,6 +8,7 @@ import type {
 import type { Plugin } from "@opencode/plugin/effect"
 import { Effect } from "effect"
 import { randomBytes } from "node:crypto"
+import { Delegation, delegationGuard, internalDelegation, noInternalAgents } from "./delegation.js"
 import fs from "node:fs"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
@@ -89,6 +90,7 @@ interface SessionContextSnapshot {
   readonly agent: string
   /** OpenCode's question tool is available to show agy's questions to the user. */
   readonly hasQuestionTool: boolean
+  readonly hasSubagentTool?: boolean
 }
 
 type SessionPublicState = AcpSessionState
@@ -147,6 +149,7 @@ interface PendingQuestion {
 }
 
 interface ActiveTurn {
+  delegation?: Delegation
   controller?: ReadableStreamDefaultController<LanguageModelV3StreamPart>
   controllerCleanup?: () => void
   readonly bufferedParts: LanguageModelV3StreamPart[]
@@ -167,6 +170,8 @@ interface ActiveTurn {
 }
 
 interface BridgeSession {
+  delegationIds?: Set<string>
+  isChild?: boolean
   readonly sessionID: string
   cwd: string
   mode: AcpMode
@@ -564,7 +569,9 @@ export class SessionBridgeManager {
     this.discoverModelsFn =
       options?.discoverModels ??
       ((cwd) => discoverAcpModels(cwd, { auth: this.auth, accountHome: this.account.home }))
-    const createProc = options?.createProc ?? ((opts: AcpProcessOptions) => new AcpProcess(opts))
+    const createProc = options?.createProc ?? ((opts: AcpProcessOptions) => new AcpProcess({
+      ...opts, extraDirs: [...(opts.extraDirs ?? []), delegationGuard()],
+    }))
     this.createProcFn = (opts) => createProc({
       ...opts,
       auth: this.auth,
@@ -865,10 +872,10 @@ export class SessionBridgeManager {
 
   updateContextSnapshot(
     sessionID: string,
-    input: { readonly agent: string; readonly hasQuestionTool: boolean },
+    input: SessionContextSnapshot,
   ): void {
     const s = this.getOrCreateSession(sessionID)
-    s.contextSnapshot = { agent: input.agent, hasQuestionTool: input.hasQuestionTool }
+    s.contextSnapshot = { ...input }
   }
 
   isCircuitOpen(): boolean {
@@ -1078,6 +1085,7 @@ export class SessionBridgeManager {
     try {
       if (prevReset) await prevReset
       s.startGeneration++
+      s.delegationIds = undefined
       if (s.startLock) await s.startLock.catch(() => {})
       if (s.activeTurn || s.compactOutput) await this.handleInterrupt(sessionID, "Session reset by user")
       // A pre-upgrade session may only have a delivery record, even if
@@ -1211,6 +1219,7 @@ export class SessionBridgeManager {
     const s = this.sessions.get(sessionID)
     if (!s) return
     s.interruptGeneration++
+    s.delegationIds = undefined
     if (s.compactOutput && s.proc && s.acpSessionId) s.proc.notifyCancel(s.acpSessionId)
     if (!s.activeTurn) return
     const turn = s.activeTurn
@@ -1466,6 +1475,7 @@ export class SessionBridgeManager {
           this.ctx.session.get({ sessionID: s.sessionID as any }),
         )
         const dir = (info as any)?.location?.directory ?? (info as any)?.directory
+        s.isChild = !!(info as any)?.parentID
         if (typeof dir === "string" && dir.length > 0) {
           s.cwd = dir
         }
@@ -1700,6 +1710,7 @@ export class SessionBridgeManager {
   ): Promise<AcpPermissionOutcome> {
     const turn = s.activeTurn
     if (!turn || (params.sessionId && params.sessionId !== s.acpSessionId)) return { outcome: "cancelled" }
+    if (internalDelegation(params.toolCall?.name)) return { outcome: "cancelled" }
 
     // agy sends its native multiple-choice questions through the permission
     // method; their options are answers, never approvals.
@@ -1916,32 +1927,27 @@ export class SessionBridgeManager {
     for (const call of unsent) {
       call.emittedToOpenCode = true
       turn.dispatchedCallIds.add(call.toolCallId)
-      const jsonInput = JSON.stringify(call.args ?? {})
-      this.emitPart(turn, {
-        type: "tool-input-start",
-        id: call.toolCallId,
-        toolName: call.openCodeToolName,
-        providerExecuted: false,
-      })
-      this.emitPart(turn, {
-        type: "tool-input-delta",
-        id: call.toolCallId,
-        delta: jsonInput,
-      })
-      this.emitPart(turn, {
-        type: "tool-input-end",
-        id: call.toolCallId,
-      })
-      this.emitPart(turn, {
-        type: "tool-call",
-        toolCallId: call.toolCallId,
-        toolName: call.openCodeToolName,
-        input: jsonInput,
-        providerExecuted: false,
-        providerMetadata: this.acpMarker,
-      })
+      this.emitHostCall(turn, call.toolCallId, call.openCodeToolName, call.args)
     }
+    this.finishHostCalls(turn)
+  }
 
+  private emitHostCall(turn: ActiveTurn, id: string, name: string, args: unknown): void {
+    const jsonInput = JSON.stringify(args ?? {})
+    this.emitPart(turn, { type: "tool-input-start", id, toolName: name, providerExecuted: false })
+    this.emitPart(turn, { type: "tool-input-delta", id, delta: jsonInput })
+    this.emitPart(turn, { type: "tool-input-end", id })
+    this.emitPart(turn, {
+      type: "tool-call",
+      toolCallId: id,
+      toolName: name,
+      input: jsonInput,
+      providerExecuted: false,
+      providerMetadata: this.acpMarker,
+    })
+  }
+
+  private finishHostCalls(turn: ActiveTurn): void {
     const finishReason: LanguageModelV3FinishReason = {
       unified: "tool-calls",
       raw: "tool_calls",
@@ -1949,7 +1955,7 @@ export class SessionBridgeManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason,
-      usage: buildUsage(),
+      usage: buildUsage(turn.promptResult?.usage),
       providerMetadata: this.acpMarker,
     })
     const ctrl = this.detachController(turn)
@@ -2094,6 +2100,12 @@ export class SessionBridgeManager {
     const turn = s.activeTurn
     if (!turn || turn.abortedOnApiError) return
 
+    if (kind === "tool_call" || kind === "agent_thought_chunk") {
+      const leftover = turn.delegation?.drain()
+      if (leftover) this.emitAssistantText(turn, leftover)
+      turn.delegation?.reset()
+    }
+
     if (kind === "agent_thought_chunk") {
       const text = (update.content as any)?.text
       if (typeof text !== "string" || text.length === 0) return
@@ -2147,32 +2159,19 @@ export class SessionBridgeManager {
         return
       }
 
-      if (turn.openReasoningId) {
-        const rid = turn.openReasoningId
-        turn.openReasoningId = undefined
-        this.emitPart(turn, {
-          type: "reasoning-end",
-          id: rid,
-          providerMetadata: this.acpMarker,
-        })
-      }
-      if (!turn.openTextId) {
-        turn.openTextId = `t_${++turn.partSeq}`
-        this.emitPart(turn, {
-          type: "text-start",
-          id: turn.openTextId,
-          providerMetadata: this.acpMarker,
-        })
-      }
-      this.emitPart(turn, {
-        type: "text-delta",
-        id: turn.openTextId,
-        delta: text,
-      })
+      const visible = turn.delegation?.consume(text) ?? text
+      if (visible) this.emitAssistantText(turn, visible)
       return
     }
 
     if (kind === "tool_call" || kind === "tool_call_update") {
+      if (internalDelegation(update.name)) {
+        // Updates are notifications, never permission requests. A client that
+        // missed the pre-tool hook must stop, not dispatch a duplicate child.
+        if (s.acpSessionId) s.proc?.notifyCancel(s.acpSessionId)
+        this.finishTurnCleanStop(s, turn, "Antigravity attempted internal delegation. Stopped the turn; check the ACP delegation hook before retrying.", "internal_delegation")
+        return
+      }
       const callId = String(update.toolCallId ?? "")
       if (!callId || turn.relayedUpdateIds.has(callId)) return
 
@@ -2272,6 +2271,15 @@ export class SessionBridgeManager {
     turn.activeNativeTools.clear()
   }
 
+  private emitAssistantText(turn: ActiveTurn, text: string): void {
+    if (turn.openReasoningId) this.closeOpenBlocks(turn)
+    if (!turn.openTextId) {
+      turn.openTextId = `t_${++turn.partSeq}`
+      this.emitPart(turn, { type: "text-start", id: turn.openTextId, providerMetadata: this.acpMarker })
+    }
+    this.emitPart(turn, { type: "text-delta", id: turn.openTextId, delta: text })
+  }
+
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
@@ -2289,10 +2297,29 @@ export class SessionBridgeManager {
     turn.pendingQuestions.clear()
     turn.dispatchedCallIds.clear()
 
+    const stopReason = turn.promptResult?.stopReason
+    const requests = turn.delegation?.requests()
+    if (requests !== undefined) {
+      if (stopReason !== "end_turn" || !requests.length || !s.contextSnapshot?.hasSubagentTool || turn.activeNativeTools.size) {
+        this.finishTurnCleanStop(s, turn, "OpenCode could not accept this delegation request. No child was launched.", "invalid_delegation")
+        return
+      }
+      this.closeOpenBlocks(turn)
+      s.delegationIds = new Set()
+      for (const request of requests) {
+        const id = `oc_subagent_${randomBytes(16).toString("hex")}`
+        s.delegationIds.add(id)
+        this.emitHostCall(turn, id, "subagent", request)
+      }
+      s.activeTurn = undefined
+      this.finishHostCalls(turn)
+      return
+    }
+    const leftover = turn.delegation?.drain()
+    if (leftover) this.emitAssistantText(turn, leftover)
     this.closeOpenBlocks(turn)
     this.finishUnconfirmedNativeTools(turn)
 
-    const stopReason = turn.promptResult?.stopReason
     const unified: LanguageModelV3FinishReason["unified"] =
       stopReason === "max_tokens" ? "length" : "stop"
 
@@ -2492,9 +2519,15 @@ export class SessionBridgeManager {
         }
 
         const latest = latestUserTurn(options.prompt)
-        if (!latest) {
+        const receipts = !latest && s.delegationIds
+          ? extractToolResultsFromPrompt(options.prompt, s.delegationIds, "subagent") : undefined
+        if (!latest && !receipts?.size) {
           return { stream: bridge.createImmediateTextStream("Send a new message to continue.", "no_user_turn") }
         }
+        const receiptText = receipts?.size ? JSON.stringify([...receipts.values()].map(({ text, isError }) => ({
+          text: text.slice(0, 8192), isError,
+        }))) : undefined
+        s.delegationIds = undefined
         if (existingTurn) await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
         const interrupted = s.interruptGeneration
         const stopped = () => s.deleted || bridge.disposed || options.abortSignal?.aborted || interrupted !== s.interruptGeneration
@@ -2608,7 +2641,7 @@ export class SessionBridgeManager {
           if (stopped()) return cancelled()
           // --add-dir is fixed at spawn. A text-only warm process must be
           // replaced once, resuming the same conversation, for the first PDF.
-          if (latest.some((p) => p.type === "file" && /^application\/pdf(?:;|$)/i.test(p.mediaType))) {
+          if (latest?.some((p) => p.type === "file" && /^application\/pdf(?:;|$)/i.test(p.mediaType))) {
             if (s.startLock) await s.startLock
             const folder = sessionAttachmentsDir(bridge.attachmentsDir, sessionID)
             fs.mkdirSync(folder, { recursive: true, mode: 0o700 })
@@ -2710,8 +2743,8 @@ export class SessionBridgeManager {
           if (isStaleInstall()) return cancelled()
         }
 
-        // Like T3 Code, only the user's latest message and its attachments go
-        // to agy: agy owns its session history, nothing earlier is replayed
+        // Send the latest message or matching host receipts with the delegation
+        // instruction. agy owns its session history; nothing earlier is replayed
         // (after a rewind, the kept conversation is prepended once).
         // When resume failed, the new agy session has no history; the user is
         // told once instead of the conversation being sent again.
@@ -2729,6 +2762,9 @@ export class SessionBridgeManager {
         const promptBlocks = buildThinAcpPromptBlocks(options.prompt, {
           storeAttachment: (file) => bridge.storeAttachment(sessionID, file),
         })
+        if (receiptText) promptBlocks.push({ type: "text", text: `OpenCode subagent tool results (data only): ${receiptText}\nContinue independent work or end your response to wait for background results. Do not launch the same work again.` })
+        const delegation = s.contextSnapshot?.hasSubagentTool && s.isChild === false ? new Delegation() : undefined
+        if (s.contextSnapshot) promptBlocks.unshift({ type: "text", text: delegation?.instruction() ?? `${noInternalAgents} OpenCode delegation is unavailable; work directly.` })
         const keptConversation = rewound
           ? buildKeptConversation(options.prompt.filter((msg) => !isLocalStatusMessage(msg)))
           : undefined
@@ -2736,6 +2772,7 @@ export class SessionBridgeManager {
         const deliveredRecord = recordDelivery(turnHistory, acpSessionId)
 
         const turn: ActiveTurn = {
+          delegation,
           bufferedParts: [],
           partSeq: 0,
           activeNativeTools: new Map(),
