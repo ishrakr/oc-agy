@@ -26,7 +26,7 @@ Thanks for your interest in contributing!
    opencode service restart
    ```
 
-   OpenCode loads the committed `dist/` bundles, not `src/`, so run `bun run build` after every source change. Rebuild and commit the bundles when their sources change: `bun run build:server` for the plugin (`dist/server/`), `bun run build:gui` for `src/gui.tsx` (`dist/gui-experimental.cjs`), `bun run build:cli` for `src/cli.ts`, `src/accounts.ts` or what they import (`bin/oc-agy.js`), and `bun run build` in `openchamber-quota/` for the quota extension (`service/main.js`, `status/main.js`). CI fails when any of them is out of date.
+   OpenCode loads the committed `dist/` bundles, not `src/`, so run `bun run build` after every source change. Rebuild with Bun 1.4.5, the version CI pins, and commit the bundles when their sources change: `bun run build:server` for the plugin (`dist/server/`), `bun run build:gui` for `src/gui.tsx` (`dist/gui-experimental.cjs`), `bun run build:cli` for `src/cli.ts`, `src/accounts.ts` or what they import (`bin/oc-agy.js`), and `bun run build` in `openchamber-quota/` for the quota extension (`service/main.js`, `status/main.js`). CI fails when any of them is out of date.
 
 4. For the quota extension, run its checks too:
 
