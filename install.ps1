@@ -67,9 +67,7 @@ try {
     try { Invoke-WebRequest -Uri "$url.sha256" -OutFile $sumFile -UseBasicParsing } catch { $haveSum = $false }
     if ($haveSum) {
         $expected = ((Get-Content $sumFile -Raw).Trim() -split '\s+')[0]
-        # Get-FileHash is missing in Windows PowerShell started from PowerShell 7.
-        $sha256 = [Security.Cryptography.SHA256]::Create()
-        $actual = [BitConverter]::ToString($sha256.ComputeHash([IO.File]::ReadAllBytes($zip))) -replace '-', ''
+        $actual = (Get-FileHash $zip -Algorithm SHA256).Hash
         if ($expected -notmatch '^[0-9a-fA-F]{64}$' -or $expected -ne $actual) { throw "Checksum mismatch for $url" }
     } else {
         Warn 'No checksum published for this release; skipped the check.'

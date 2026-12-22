@@ -55,6 +55,8 @@ const server = Bun.serve({
 
 const env: Record<string, string | undefined> = { ...process.env, HOME: home, USERPROFILE: home, LOCALAPPDATA: localAppData }
 for (const key of ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "OC_AGY_VERSION", "OC_AGY_NO_QUOTA"]) delete env[key]
+// CI's PowerShell 7 passes on its module path, which breaks Windows PowerShell's own cmdlets.
+for (const key of Object.keys(env)) if (key.toLowerCase() === "psmodulepath") delete env[key]
 
 async function install(): Promise<string> {
   const name = windows ? "install.ps1" : "install.sh"
