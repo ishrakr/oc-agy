@@ -185,7 +185,7 @@ export async function readAllQuotas(
     try {
       const home = id === MAIN_ACCOUNT_ID ? undefined : accountHome(id, env)
       const data = home && !hasSavedLogin(home)
-        ? failure(`Not signed in. Run: oc-agy-acp login "${name}"`)
+        ? failure(`Not signed in. Run: oc-agy login "${name}"`)
         : await runAgyQuota(binary, cwd, home, env)
       accounts[index] = { id, name, data }
     } catch {

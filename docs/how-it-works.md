@@ -63,7 +63,7 @@ How each part of the plugin uses `agy`:
 | Chat turns | `agy acp` (`session/prompt` with your message) | No |
 | `/compact` | `agy`'s own `/compact` command, in the session's `agy` conversation | No: only when you run it |
 | Model list | `agy acp` `session/new`, read and closed without a prompt | At startup when the saved list is older than six hours |
-| Extra-account sign-in | `agy acp --login` | No: only when you run `oc-agy-acp` |
+| Extra-account sign-in | `agy acp --login` | No: only when you run `oc-agy` |
 | Quota section (OpenChamber) | headless `agy -p "/quota"`, a local command with no model turn | Every minute while the section is visible |
 
 The flags the plugin passes are `agy acp`'s own (`--stdio`, `--process-per-session`, `--add-dir`, `--gemini_dir`, `--app_data_dir`). For extra accounts it also sets `GEMINI_HOME` and `agy`'s `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, which make `agy` keep that account's login in a file in its own folder instead of the OS keyring. Both are `agy`'s own settings and change where `agy` stores data, not how it runs; the file-storage setting is in `agy`'s release notes but not yet on the public docs pages.

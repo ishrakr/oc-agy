@@ -39,7 +39,7 @@ const main = (data = usage): AccountsQuota => ({ accounts: [{ id: "main", name: 
 describe("which sessions are Antigravity's", () => {
   test("the main provider and each account's provider", () => {
     expect(antigravityTargetOf("antigravity-acp/gemini-4-neon")).toEqual({ account: "main", modelId: "gemini-4-neon" })
-    expect(antigravityTargetOf("oc-agy-acp-work/claude-opus-5-5")).toEqual({ account: "work", modelId: "claude-opus-5-5" })
+    expect(antigravityTargetOf("oc-agy-work/claude-opus-5-5")).toEqual({ account: "work", modelId: "claude-opus-5-5" })
     expect(antigravityTargetOf("fs-cortex/claude-opus-latest")).toBeNull()
     expect(antigravityTargetOf("google/gemini-3-pro")).toBeNull()
     expect(antigravityTargetOf(undefined)).toBeNull()
@@ -103,7 +103,7 @@ describe("several accounts", () => {
     accounts: [
       { id: "main", name: "Main", data: usage },
       { id: "work", name: "Work", data: usage },
-      { id: "spare", name: "Spare", data: failure('Not signed in. Run: oc-agy-acp login "Spare"') },
+      { id: "spare", name: "Spare", data: failure('Not signed in. Run: oc-agy login "Spare"') },
     ],
   }
 
@@ -117,7 +117,7 @@ describe("several accounts", () => {
     expect(views[1].groups[0]).toMatchObject({ name: "Gemini", current: true })
     // The same model on another account is not this session's quota.
     expect(views[0].groups.some((g) => g.current)).toBe(false)
-    expect(views[2].error).toContain("oc-agy-acp login")
+    expect(views[2].error).toContain("oc-agy login")
   })
 
   test("outside Antigravity sessions nothing is marked, in the order added", () => {

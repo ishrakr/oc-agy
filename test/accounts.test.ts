@@ -19,13 +19,14 @@ import {
   readRegistry,
   savedLoginFiles,
   validateAccountName,
+  withoutAmbientCredentials,
   writeAccounts,
 } from "../src/accounts.js"
 import { hasNonAcpAssistantHistory, isLocalStatusMessage } from "../src/history-sanitizer.js"
 import { FOREIGN_HISTORY_MESSAGE, SessionBridgeManager, deleteSessionData, resetSharedCatalogForTests } from "../src/session-bridge.js"
 
 function tempDir(): string {
-  return fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "oc-agy-acp-"))
+  return fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "oc-agy-"))
 }
 
 function makeCtx(store = new Map<string, unknown>()) {
@@ -57,10 +58,15 @@ async function readAll(stream: ReadableStream<any>) {
 
 describe("account registry", () => {
   test("provider IDs map to accounts and back", () => {
-    expect(accountProviderID("main")).toBe("oc-agy-acp")
-    expect(accountProviderID("work")).toBe("oc-agy-acp-work")
+    expect(accountProviderID("main")).toBe("oc-agy")
+    expect(accountProviderID("work")).toBe("oc-agy-work")
+    expect(accountIdOfProvider("oc-agy")).toBe("main")
+    expect(accountIdOfProvider("oc-agy-work")).toBe("work")
+    // IDs from before 0.9.0 still lead to the same account.
     expect(accountIdOfProvider("oc-agy-acp")).toBe("main")
     expect(accountIdOfProvider("oc-agy-acp-work")).toBe("work")
+    for (const id of ["acp", "acp-work", "acpx"]) expect(accountIdOfProvider(accountProviderID(id))).toBe(id)
+    expect(accountProviderID("acp")).not.toBe("oc-agy-acp")
     expect(accountIdOfProvider("antigravity-acp")).toBe("main")
     expect(accountIdOfProvider("antigravity-acp-work")).toBe("work")
     expect(accountIdOfProvider("antigravity-acp-")).toBeNull()
@@ -171,12 +177,25 @@ describe("account registry", () => {
       GOOGLE_API_KEY: "g",
       GOOGLE_APPLICATION_CREDENTIALS: "/adc.json",
       GOOGLE_CLOUD_PROJECT: "p",
-    })
+    }, "linux")
     expect(env).toEqual({
       PATH: "/bin",
       GEMINI_HOME: "/acct",
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
     })
+  })
+
+  test("agy's background updater is off on Windows only", () => {
+    // agy ignores "1", and Windows treats differently cased names as one variable.
+    const base = { PATH: "/bin", agy_cli_disable_auto_update: "1" }
+    expect(accountAgyEnv("/acct", base, "win32")).toEqual({
+      PATH: "/bin",
+      GEMINI_HOME: "/acct",
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+    })
+    expect(withoutAmbientCredentials(base, [], "win32")).toEqual({ PATH: "/bin", AGY_CLI_DISABLE_AUTO_UPDATE: "true" })
+    expect(withoutAmbientCredentials(base, [], "linux")).toEqual(base)
   })
 })
 
@@ -229,7 +248,7 @@ describe("account bridges", () => {
       ctx.rpc = { register: (_contract: unknown, handlers: any) => Effect.sync(() => { rpc = handlers }) }
       await Effect.runPromise(Effect.scoped(plugin.effect(ctx)))
       expect(providers).toEqual([])
-      for (const providerID of [undefined, "oc-agy-acp-work", "oc-agy-acp-removed"]) {
+      for (const providerID of [undefined, "oc-agy-work", "oc-agy-removed"]) {
         await expect(Effect.runPromise(rpc.getState({ sessionID: "ses_check", providerID }))).rejects.toThrow(/unavailable/)
       }
     } finally {
@@ -324,7 +343,7 @@ describe("account bridges", () => {
       account: { id: "work", name: "Work", home: "/acct/work" },
     })
     try {
-      expect(work.providerID).toBe("oc-agy-acp-work")
+      expect(work.providerID).toBe("oc-agy-work")
       const ask = (b: SessionBridgeManager, sid: string) =>
         b
           .createLanguageModel("gemini-4-neon")
@@ -339,8 +358,8 @@ describe("account bridges", () => {
       expect(store.get("antigravity-acp:session:ses-a")).toBe("acp-main")
       expect(store.get("antigravity-acp:account:work:session:ses-b")).toBe("acp-work")
       expect(store.has("antigravity-acp:session:ses-b")).toBe(false)
-      expect(mainParts.find((p) => p.type === "finish").providerMetadata).toEqual({ "oc-agy-acp": { acp: true } })
-      expect(workParts.find((p) => p.type === "finish").providerMetadata).toEqual({ "oc-agy-acp-work": { acp: true } })
+      expect(mainParts.find((p) => p.type === "finish").providerMetadata).toEqual({ "oc-agy": { acp: true } })
+      expect(workParts.find((p) => p.type === "finish").providerMetadata).toEqual({ "oc-agy-work": { acp: true } })
       expect(work.getState("ses-b").account).toBe("Work")
       expect(main.getState("ses-a").account).toBe("Main")
       const blocked = await ask(work, "ses-a")
@@ -381,10 +400,10 @@ describe("account bridges", () => {
     }
     // Any Antigravity account's reply is Antigravity's, not another model's.
     expect(hasNonAcpAssistantHistory([...main, fromWork] as any)).toBe(false)
-    expect(hasNonAcpAssistantHistory([...main, fromWork] as any, "oc-agy-acp")).toBe(true)
-    expect(hasNonAcpAssistantHistory([...main, fromWork] as any, "oc-agy-acp-work")).toBe(false)
+    expect(hasNonAcpAssistantHistory([...main, fromWork] as any, "oc-agy")).toBe(true)
+    expect(hasNonAcpAssistantHistory([...main, fromWork] as any, "oc-agy-work")).toBe(false)
     const unmarked = { ...fromWork, content: [{ type: "text", text: "reply", providerOptions: { "antigravity-acp-work": {} } }] }
-    expect(hasNonAcpAssistantHistory([...main, unmarked] as any, "oc-agy-acp-work")).toBe(true)
+    expect(hasNonAcpAssistantHistory([...main, unmarked] as any, "oc-agy-work")).toBe(true)
     expect(isLocalStatusMessage(localWork as any)).toBe(true)
 
     // OpenCode hands a reply's metadata only to its own provider: on another
@@ -430,7 +449,7 @@ describe("account bridges", () => {
         headers: { "x-opencode-session-id": "ses-d", "x-opencode-request-kind": "primary" },
       } as any)
       const text = (await readAll(stream)).filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
-      expect(text).toContain('oc-agy-acp login "Spare"')
+      expect(text).toContain('oc-agy login "Spare"')
       expect(bridge.getState("ses-d").lastError).toContain("not signed in")
     } finally {
       await bridge.disposeAll()

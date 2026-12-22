@@ -5,12 +5,18 @@ An optional OpenChamber extension that adds an **Antigravity** section to Work S
 ## What it shows
 
 - The groups `agy` reports, in `agy`'s order, in every session.
-- With [separate accounts](../docs/accounts.md), every account under its name: your normal login as **Main** (unless turned off with `oc-agy-acp main off`), then each account in the order you added them. The order never changes.
+- With [separate accounts](../docs/accounts.md), every account under its name: your normal login as **Main** (unless turned off with `oc-agy main off`), then each account in the order you added them. The order never changes.
 - In a session on an Antigravity model, the other accounts and the other group are dimmed, so the quota that session uses stands out.
-- An account that isn't signed in shows the command that signs it in: `oc-agy-acp login "<name>"`.
+- An account that isn't signed in shows the command that signs it in: `oc-agy login "<name>"`.
 - With only your normal login, the section shows just its groups, without account headings.
 
 It adds no card to **Settings → Usage**.
+
+In OpenChamber:
+
+![The Antigravity extension in OpenChamber's Work Status, with the 5-hour and weekly limits of two accounts](../assets/openchamber-extension.png)
+
+With named accounts, in a session on the Work account:
 
 ![The Antigravity quota section with example Main and Work accounts and 5-hour and weekly limits](../assets/antigravity-quota.png)
 
@@ -25,6 +31,7 @@ agy -p "/quota" --output-format json
 - It reads no tokens, calls no Google endpoint itself and runs no model turn, so it costs no quota.
 - Each read starts `agy` once per signed-in account, one at a time (about 2 seconds and 240 MB each). After 18 seconds the section can show partial results while the remaining accounts finish. Concurrent requests share the read; the section refreshes every minute while visible.
 - It removes ambient Google credentials from `agy`'s environment, like the plugin.
+- On Windows it starts `agy` with its background updater off, because that updater opens a terminal window. Run `agy update` to update it.
 
 Google's [Terms](https://antigravity.google/terms) (section 6) list headless use of the CLI as a supported interface. **Main** always reports the normal `agy` login's plan quota. The extension does not read OpenCode's plugin options and cannot report API key or Agent Platform usage.
 
@@ -46,9 +53,9 @@ OpenChamber's built-in Antigravity card reads a different account file (`antigra
 | :--- | :--- |
 | Allow the local service for Antigravity quota in Settings → Extensions. | Allow it there |
 | Antigravity quota is paused in Settings → Extensions. | Resume it there |
-| Not signed in. Run: `oc-agy-acp login "<name>"` | Sign that account in |
+| Not signed in. Run: `oc-agy login "<name>"` | Sign that account in |
 | agy was not found (...). Install the Antigravity CLI or set AGY_BIN. | Install `agy` or set `AGY_BIN` |
-| No Antigravity accounts. | Turn the main login on (`oc-agy-acp main on`) or add an account |
+| No Antigravity accounts. | Turn the main login on (`oc-agy main on`) or add an account |
 
 ## How it is built
 

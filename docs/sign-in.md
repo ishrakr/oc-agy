@@ -19,7 +19,7 @@ In the plugin's entry in `opencode.json(c)`:
 {
   "plugins": [
     {
-      "package": "github:ishrakr/oc-agy-acp",
+      "package": "github:ishrakr/oc-agy",
       "options": {
         "authMethod": "agent-platform",
         "gcpProject": "my-project",

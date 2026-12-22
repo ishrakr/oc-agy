@@ -3,8 +3,8 @@
 ## No Antigravity provider in the model picker
 
 1. **Is the plugin loaded?** `opencode plugin list` should list it. Restart OpenCode after installing (`opencode service restart`; `Ctrl+R` in Desktop).
-2. **Is `agy` signed in?** Run `agy` in a terminal. For extra accounts, `oc-agy-acp list` should say `signed in`.
-3. **Is the main account turned off?** `oc-agy-acp list` shows `off` next to Main. Turn it on with `oc-agy-acp main on` and restart OpenCode.
+2. **Is `agy` signed in?** Run `agy` in a terminal. For extra accounts, `oc-agy list` should say `signed in`.
+3. **Is the main account turned off?** `oc-agy list` shows `off` next to Main. Turn it on with `oc-agy main on` and restart OpenCode.
 4. **Has the model list been read?** A provider appears only once its models are known. The first read runs in the background after OpenCode starts; wait a few seconds and reopen the picker. If it still doesn't appear, restart OpenCode.
 5. **Can OpenCode find `agy`?** See the next section.
 
@@ -27,7 +27,7 @@ This is on purpose: the plugin never silently uses another method.
 Run the command from the message in a terminal:
 
 ```bash
-oc-agy-acp login "X"
+oc-agy login "X"
 ```
 
 Then send your message again. If the account's models are missing from the picker, restart OpenCode so it reads them.
@@ -74,9 +74,21 @@ Running sessions keep the old `agy` process. `/agy-reset` restarts the current s
 
 Open **Settings → Extensions** in OpenChamber and allow the Antigravity quota extension's local service. After an update that changes what the extension asks for, OpenChamber asks again. See [openchamber-quota](../openchamber-quota/README.md).
 
+## A terminal window opens on Windows when the quota loads
+
+`agy` checks for updates in the background, at most every 15 minutes, and that check opens a window ([antigravity-cli#942](https://github.com/google-antigravity/antigravity-cli/issues/942)). Version 0.9.0 and later start `agy` with that check off on Windows, so update the plugin, and run `agy update` yourself now and then.
+
+If other programs that run `agy` still open a window, turn the check off for your whole Windows user, then restart them. The value must be exactly `true`:
+
+```powershell
+[Environment]::SetEnvironmentVariable('AGY_CLI_DISABLE_AUTO_UPDATE', 'true', 'User')
+```
+
+Windows that open every few seconds while OpenCode works have another cause, in OpenCode itself ([opencode#52266](https://github.com/anomalyco/opencode/issues/52266)).
+
 ## Reporting a bug
 
-Open an issue at [github.com/ishrakr/oc-agy-acp/issues](https://github.com/ishrakr/oc-agy-acp/issues) with:
+Open an issue at [github.com/ishrakr/oc-agy/issues](https://github.com/ishrakr/oc-agy/issues) with:
 
 - `opencode --version`, `agy --version`, and the plugin version or commit,
 - the sign-in method and whether the session used an extra account,

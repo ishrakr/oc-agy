@@ -15,13 +15,17 @@ import os from "node:os";
 import path from "node:path";
 
 // src/account-ids.ts
-var MAIN_PROVIDER_ID = "oc-agy-acp";
+var MAIN_PROVIDER_ID = "oc-agy";
+var OLD_PROVIDER_ID = "oc-agy-acp";
 var MAIN_ACCOUNT_ID = "main";
 function isExtraAccountId(id) {
   return typeof id === "string" && /^[a-z0-9][a-z0-9-]{0,31}$/.test(id) && id !== MAIN_ACCOUNT_ID;
 }
 function accountProviderID(accountId) {
-  return accountId === MAIN_ACCOUNT_ID ? MAIN_PROVIDER_ID : `${MAIN_PROVIDER_ID}-${accountId}`;
+  if (accountId === MAIN_ACCOUNT_ID)
+    return MAIN_PROVIDER_ID;
+  const base = /^acp(-|$)/.test(accountId) ? OLD_PROVIDER_ID : MAIN_PROVIDER_ID;
+  return `${base}-${accountId}`;
 }
 
 // src/accounts.ts
@@ -87,7 +91,7 @@ function writeAccounts(accounts, env = process.env, mainEnabled, expected) {
   try {
     const current = readRegistry(env);
     if (expected && JSON.stringify(expected) !== JSON.stringify(current)) {
-      throw new Error("The account list changed. Check oc-agy-acp list and try again.");
+      throw new Error("The account list changed. Check oc-agy list and try again.");
     }
     const active = new Set(accounts.map((a) => a.id));
     if (current.retired.some((id) => active.has(id)))
@@ -162,12 +166,16 @@ function withoutAmbientCredentials(base, keep = [], platform = process.platform)
     const name = platform === "win32" ? key.toUpperCase() : key;
     if (doomed.has(name) || name.startsWith("ANTIGRAVITY_ACP_") || name.startsWith("OPENCHAMBER_SERVICE_"))
       continue;
+    if (platform === "win32" && name === "AGY_CLI_DISABLE_AUTO_UPDATE")
+      continue;
     env[key] = value;
   }
+  if (platform === "win32")
+    env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
   return env;
 }
-function accountAgyEnv(home, base = process.env) {
-  const env = withoutAmbientCredentials(base);
+function accountAgyEnv(home, base = process.env, platform = process.platform) {
+  const env = withoutAmbientCredentials(base, [], platform);
   env.GEMINI_HOME = home;
   env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
   return env;
@@ -292,10 +300,11 @@ var MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024;
 import fs3 from "node:fs";
 import os3 from "node:os";
 import path3 from "node:path";
-var PLUGIN_DIR_NAME = "oc-agy-acp";
+var PLUGIN_DIR_NAME = "oc-agy";
 var PLUGIN_ENTRY = `./${PLUGIN_DIR_NAME}`;
 var SCHEMA = "https://opencode.ai/config.json";
-var LEGACY_ENTRY = /^(?:github:ishrakr\/oc-agy-acp|@ishrakr\/oc-agy-acp)(?:[#@].*)?$/;
+var LEGACY_ENTRY = /^(?:(?:\.\/)?oc-agy-acp|(?:github:|@)ishrakr\/oc-agy(?:-acp)?(?:[#@].*)?)$/;
+var OLD_PLUGIN_ENTRY = "./oc-agy-acp";
 function openCodeConfigDir(env = process.env) {
   const home = process.platform === "win32" && env.USERPROFILE || env.HOME || os3.homedir();
   return path3.join(env.XDG_CONFIG_HOME?.trim() || path3.join(home, ".config"), "opencode");
@@ -342,9 +351,11 @@ function enablePlugin(file = openCodeConfigPath()) {
   return editPlugins(file, (plugins) => {
     const previous = plugins.find((entry) => isOurs(entry) && typeof entry === "object" && entry !== null && entry.options !== undefined);
     const options = typeof previous === "object" && previous !== null ? previous.options : undefined;
-    const kept = plugins.filter((entry) => !isOurs(entry));
     const entry = options === undefined ? PLUGIN_ENTRY : { package: PLUGIN_ENTRY, options };
-    return [...kept, entry];
+    const next = plugins.filter((entry) => !isOurs(entry));
+    const at = plugins.findIndex(isOurs);
+    next.splice(at < 0 ? next.length : at, 0, entry);
+    return next;
   }, true);
 }
 function disablePlugin(file = openCodeConfigPath()) {
@@ -389,12 +400,17 @@ function editPlugins(file, edit, create) {
     fs3.writeFileSync(file, `${original.slice(0, brace + 1)}${line}${original.slice(brace + 1)}`);
     return { file, changed: true, message: `Added "plugins" to ${file}.` };
   }
+  const renamed = original.replaceAll(JSON.stringify(OLD_PLUGIN_ENTRY), JSON.stringify(PLUGIN_ENTRY));
+  if (JSON.stringify(JSON.parse(stripJsonc(renamed)).plugins) === JSON.stringify(after)) {
+    fs3.writeFileSync(file, renamed);
+    return { file, changed: true, message: `Updated "plugins" in ${file}.` };
+  }
   throw new Error(`${file} has comments or trailing commas, so it was left as it is. Set its "plugins" list to:
   "plugins": ${JSON.stringify(after)}`);
 }
 
 // src/cli.ts
-var USAGE = `Usage: oc-agy-acp <command>
+var USAGE = `Usage: oc-agy <command>
 
   list                   Accounts, their OpenCode provider and whether they are signed in
   main on|off            Offer or stop offering your normal agy login ("Antigravity (ACP)")
@@ -419,7 +435,7 @@ function need(accounts, query) {
   const account = findAccount(accounts, query);
   if (!account) {
     const names = accounts.map((a) => `"${a.name}"`).join(", ");
-    throw new CliError(`No account "${query}". ${names ? `Accounts: ${names}.` : "Add one with: oc-agy-acp add <name>"}`);
+    throw new CliError(`No account "${query}". ${names ? `Accounts: ${names}.` : "Add one with: oc-agy add <name>"}`);
   }
   return account;
 }
@@ -475,7 +491,7 @@ async function main(argv) {
         [
           "Main",
           MAIN_PROVIDER_ID,
-          mainEnabled ? "your normal agy login (~/.gemini)" : "off (oc-agy-acp main on)"
+          mainEnabled ? "your normal agy login (~/.gemini)" : "off (oc-agy main on)"
         ],
         ...accounts.map((a) => [
           a.name,
@@ -488,13 +504,13 @@ async function main(argv) {
         console.log(`${r[0].padEnd(widths[0])}  ${r[1].padEnd(widths[1])}  ${r[2]}`);
       if (accounts.length === 0)
         console.log(`
-No extra accounts yet. Add one with: oc-agy-acp add <name>`);
+No extra accounts yet. Add one with: oc-agy add <name>`);
       return 0;
     }
     case "main": {
       const value = args[0];
       if (value !== "on" && value !== "off")
-        throw new CliError("Usage: oc-agy-acp main on|off");
+        throw new CliError("Usage: oc-agy main on|off");
       save(accounts, value === "on");
       console.log(value === "on" ? 'OpenCode offers your normal agy login again as "Antigravity (ACP)". Restart OpenCode.' : `OpenCode and the quota section no longer use your normal agy login. Restart OpenCode; "Antigravity (ACP)" disappears. Sessions on it stay readable but can't continue.`);
       return 0;
@@ -513,7 +529,7 @@ No extra accounts yet. Add one with: oc-agy-acp add <name>`);
       const ok = await runLogin(account);
       console.log(ok ? `
 "${name}" is signed in. Restart OpenCode, then pick a model under "Antigravity (${name})".` : `
-"${name}" is not signed in yet. Run: oc-agy-acp login "${name}"`);
+"${name}" is not signed in yet. Run: oc-agy login "${name}"`);
       return ok ? 0 : 1;
     }
     case "login": {
@@ -535,7 +551,7 @@ No extra accounts yet. Add one with: oc-agy-acp add <name>`);
     }
     case "rename": {
       if (args.length !== 2)
-        throw new CliError("Usage: oc-agy-acp rename <name> <new name> (quote names with spaces)");
+        throw new CliError("Usage: oc-agy rename <name> <new name> (quote names with spaces)");
       const account = need(accounts, args[0]);
       const name = validateAccountName(args[1]);
       const clash = findAccount(accounts, name);

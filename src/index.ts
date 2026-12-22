@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin/effect"
 import { Effect, Stream } from "effect"
 import { isLegacyAcpModel, resolveAcpAuthConfig, type AcpDiscoveredModel } from "./acp-client.js"
-import { STORAGE_PLUGIN_ID } from "./account-ids.js"
+import { STORAGE_PLUGIN_ID, oldProviderIDs } from "./account-ids.js"
 import {
   MAIN_ACCOUNT_ID,
   MAIN_PROVIDER_ID,
@@ -139,8 +139,7 @@ export default Plugin.define({
 
       yield* ctx.provider.transform((editor) => {
         for (const id of accountIds) {
-          const legacyID = id === MAIN_ACCOUNT_ID ? STORAGE_PLUGIN_ID : `${STORAGE_PLUGIN_ID}-${id}`
-          for (const providerID of [legacyID, accountProviderID(id)]) {
+          for (const providerID of [...oldProviderIDs(id), accountProviderID(id)]) {
             if (editor.get(providerID)) editor.remove(providerID)
           }
         }

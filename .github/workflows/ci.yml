@@ -25,12 +25,12 @@ jobs:
       - run: bun run typecheck
       - run: bun run test
       - run: bun run build
-      - run: node bin/oc-agy-acp.js list
+      - run: node bin/oc-agy.js list
       - name: The plugin bundle loads in plain Node.js
         run: node -e "import('./dist/server/index.js').then((m) => { if (!m.default?.id) throw new Error('no plugin export') })"
       - name: Committed bundles are up to date
         if: runner.os == 'Linux'
-        run: git diff --exit-code -- dist bin/oc-agy-acp.js
+        run: git diff --exit-code -- dist bin/oc-agy.js
       - name: Installer scripts parse
         shell: bash
         run: |
@@ -38,6 +38,10 @@ jobs:
           if command -v pwsh >/dev/null; then
             pwsh -NoProfile -Command '$e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile("install.ps1", [ref]$null, [ref]$e); if ($e) { $e; exit 1 }'
           fi
+      - name: The installer upgrades an oc-agy-acp install
+        run: |
+          bun run build:release
+          bun run scripts/check-installer.ts
       - name: OpenChamber quota extension
         working-directory: openchamber-quota
         shell: bash

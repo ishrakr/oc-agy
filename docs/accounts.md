@@ -9,10 +9,10 @@ Like T3 Code, the plugin can run several Google accounts side by side.
 ## Add an account
 
 ```bash
-oc-agy-acp add "Work"
+oc-agy add "Work"
 ```
 
-(The [installer](./installation.md#2-run-the-installer) adds the `oc-agy-acp` command; open a new terminal after installing. Without it, run `node ~/.config/opencode/oc-agy-acp/bin/oc-agy-acp.js add "Work"`.)
+(The [installer](./installation.md#2-run-the-installer) adds the `oc-agy` command; open a new terminal after installing. Without it, run `node ~/.config/opencode/oc-agy/bin/oc-agy.js add "Work"`.)
 
 1. `agy` prints a Google sign-in link. Open it on any device.
 2. Sign in with the Google account you want for "Work".
@@ -28,31 +28,31 @@ Run the command in a terminal you can type into: the sign-in waits for you to pa
 
 | Command | What it does |
 | :--- | :--- |
-| `oc-agy-acp list` | Every account, its OpenCode provider ID and whether it is signed in |
-| `oc-agy-acp add <name>` | Add an account and sign it in |
-| `oc-agy-acp login <name>` | Sign the same Google account in again. Use `add` for a different identity. |
-| `oc-agy-acp logout <name>` | Delete its saved Google login |
-| `oc-agy-acp rename <name> <new>` | Change the name OpenCode shows (the provider ID stays) |
-| `oc-agy-acp remove <name> [--yes]` | Remove it and delete its folder, including `agy`'s conversations for it |
-| `oc-agy-acp main off` / `on` | Stop or start offering your normal `agy` login as **Antigravity (ACP)** |
-| `oc-agy-acp help` | Usage |
+| `oc-agy list` | Every account, its OpenCode provider ID and whether it is signed in |
+| `oc-agy add <name>` | Add an account and sign it in |
+| `oc-agy login <name>` | Sign the same Google account in again. Use `add` for a different identity. |
+| `oc-agy logout <name>` | Delete its saved Google login |
+| `oc-agy rename <name> <new>` | Change the name OpenCode shows (the provider ID stays) |
+| `oc-agy remove <name> [--yes]` | Remove it and delete its folder, including `agy`'s conversations for it |
+| `oc-agy main off` / `on` | Stop or start offering your normal `agy` login as **Antigravity (ACP)** |
+| `oc-agy help` | Usage |
 
 Names are case-insensitive, at most 40 characters, and can't be `main`. Quote names with spaces. Restart OpenCode after adding, renaming or removing an account, or after `main on`/`off`.
 
 Example `list` output:
 
 ```text
-Main      oc-agy-acp            your normal agy login (~/.gemini)
-Work      oc-agy-acp-work       signed in
-Personal  oc-agy-acp-personal   not signed in
+Main      oc-agy            your normal agy login (~/.gemini)
+Work      oc-agy-work       signed in
+Personal  oc-agy-personal   not signed in
 ```
 
 ## Using your main Google account
 
 Your main account is whatever `agy` itself is signed in to. You have two options:
 
-- **As the main provider:** run `agy` (or `agy acp --login`) and sign in, then make sure it is on with `oc-agy-acp main on`. It shows as **Antigravity (ACP)**.
-- **As a named account:** `oc-agy-acp add "Personal"` and sign in with it. Use this if you'd rather keep every account in the same, separate setup.
+- **As the main provider:** run `agy` (or `agy acp --login`) and sign in, then make sure it is on with `oc-agy main on`. It shows as **Antigravity (ACP)**.
+- **As a named account:** `oc-agy add "Personal"` and sign in with it. Use this if you'd rather keep every account in the same, separate setup.
 
 `main off` is useful when you only want the named accounts: OpenCode then never starts `agy` for the main login, and the quota section skips it. Sessions that used it stay readable but can't continue.
 
@@ -100,4 +100,4 @@ So the login is kept in a file (mode `0600`) in that folder, rather than in the 
 
 ## Signed-out accounts
 
-An extra account that isn't signed in at startup is left out of the model picker, even with a cached model list. Run `oc-agy-acp login "<name>"` and reload the plugin. The quota section in OpenChamber shows the same command.
+An extra account that isn't signed in at startup is left out of the model picker, even with a cached model list. Run `oc-agy login "<name>"` and reload the plugin. The quota section in OpenChamber shows the same command.

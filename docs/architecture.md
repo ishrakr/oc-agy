@@ -20,8 +20,8 @@ src/
 ├── rpc.ts               RPC contract between the plugin and the GUI
 ├── gui.tsx              The ACP pill, popover and slash commands (gui-experimental)
 ├── opencode-config.ts   Turns the plugin on and off in OpenCode's global config (installers)
-└── cli.ts               The oc-agy-acp command
-bin/oc-agy-acp.js        Built from src/cli.ts (committed)
+└── cli.ts               The oc-agy command
+bin/oc-agy.js        Built from src/cli.ts (committed)
 dist/server/             Built from src/index.ts and src/rpc.ts, dependencies bundled in (committed)
 dist/gui-experimental.cjs Built from src/gui.tsx (committed)
 install.ps1, install.sh  One-line installers; they download the release zip
@@ -32,7 +32,7 @@ test/                    Bun tests: plugin, accounts, parity with T3 Code's beha
 
 ## How a turn flows
 
-1. **`index.ts`** registers one provider per account (`oc-agy-acp`, `oc-agy-acp-<id>`), each with its own `SessionBridgeManager`, and the AI SDK `sdk`/`language` hooks that return the bridge's language model.
+1. **`index.ts`** registers one provider per account (`oc-agy`, `oc-agy-<id>`), each with its own `SessionBridgeManager`, and the AI SDK `sdk`/`language` hooks that return the bridge's language model.
 2. The **`context` hook** clears OpenCode's system prompt and tools (keeping only `question` and `subagent` when available) for Antigravity models, and runs the history sanitizer.
 3. The **`model.request` hook** passes the OpenCode session ID, request kind and selected variant as headers to the language model.
 4. **`SessionBridgeManager.doStream`** requires a primary request and session ID, handles pending question answers, checks the latest user turn, provider markers and the persisted account binding, and resolves the model and effort against the account's catalog.
@@ -67,10 +67,10 @@ The plugin and RPC registration IDs stay `antigravity-acp` so OpenCode continues
 | :--- | :--- | :--- |
 | `bun run build:server` | `dist/server/index.js`, `dist/server/rpc.js` | any plugin source changed |
 | `bun run build:gui` | `dist/gui-experimental.cjs` | `src/gui.tsx` or what it imports changed |
-| `bun run build:cli` | `bin/oc-agy-acp.js` | `src/cli.ts`, `src/accounts.ts` or what they import changed |
+| `bun run build:cli` | `bin/oc-agy.js` | `src/cli.ts`, `src/accounts.ts` or what they import changed |
 | `bun run build` | all three above | before committing |
 | `bun run build` in `openchamber-quota/` | `service/main.js`, `status/main.js` | the extension's sources, or `src/accounts.ts` / `src/acp-client.ts`, changed |
-| `bun run build:release` | `release/oc-agy-acp.zip` and `.sha256` | CI, for a GitHub release |
+| `bun run build:release` | `release/oc-agy.zip` and `.sha256` | CI, for a GitHub release |
 
 The server bundle includes `effect` and `@opencode/plugin`, so OpenCode loads it with no `node_modules` and no TypeScript loader. That is what lets the installers copy files and stop: OpenChamber's bundled server, for one, runs plain Node.js and can't install `github:` plugins or strip TypeScript parameter properties.
 

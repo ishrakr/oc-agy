@@ -1,6 +1,6 @@
-// Builds the release archive the installers download: `oc-agy-acp.zip` with
-// one `oc-agy-acp/` folder holding only what runs (the bundled plugin, the GUI
-// bundle, the `oc-agy-acp` command and the OpenChamber quota extension).
+// Builds the release archive the installers download: `oc-agy.zip` with
+// one `oc-agy/` folder holding only what runs (the bundled plugin, the GUI
+// bundle, the `oc-agy` command and the OpenChamber quota extension).
 // Usage: bun run scripts/build-release.ts [out-dir]   (default: release/)
 import { createHash } from "node:crypto"
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
@@ -15,7 +15,7 @@ const FILES = [
   "LICENSE",
   "dist/server",
   "dist/gui-experimental.cjs",
-  "bin/oc-agy-acp.js",
+  "bin/oc-agy.js",
   "openchamber-quota/package.json",
   "openchamber-quota/README.md",
   "openchamber-quota/service",
@@ -44,7 +44,7 @@ let offset = 0
 for (const path of paths) {
   const data = readFileSync(join(root, path))
   const packed = deflateRawSync(data, { level: 9 })
-  const name = Buffer.from(`oc-agy-acp/${path}`, "utf8")
+  const name = Buffer.from(`oc-agy/${path}`, "utf8")
   const crc = crc32(data)
   const mode = path.startsWith("bin/") ? 0o100755 : 0o100644
   const local = Buffer.alloc(30)
@@ -86,8 +86,8 @@ end.writeUInt32LE(offset, 16)
 const zip = Buffer.concat([...locals, directory, end])
 
 mkdirSync(outDir, { recursive: true })
-const out = join(outDir, "oc-agy-acp.zip")
+const out = join(outDir, "oc-agy.zip")
 writeFileSync(out, zip)
 const sha = createHash("sha256").update(zip).digest("hex")
-writeFileSync(`${out}.sha256`, `${sha}  oc-agy-acp.zip\n`)
+writeFileSync(`${out}.sha256`, `${sha}  oc-agy.zip\n`)
 console.log(`${relative(root, out) || out}  ${paths.length} files  ${(zip.length / 1024).toFixed(1)} KB  sha256 ${sha}`)

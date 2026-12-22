@@ -99,12 +99,16 @@ function withoutAmbientCredentials(base, keep = [], platform = process.platform)
     const name = platform === "win32" ? key.toUpperCase() : key;
     if (doomed.has(name) || name.startsWith("ANTIGRAVITY_ACP_") || name.startsWith("OPENCHAMBER_SERVICE_"))
       continue;
+    if (platform === "win32" && name === "AGY_CLI_DISABLE_AUTO_UPDATE")
+      continue;
     env[key] = value;
   }
+  if (platform === "win32")
+    env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
   return env;
 }
-function accountAgyEnv(home, base = process.env) {
-  const env = withoutAmbientCredentials(base);
+function accountAgyEnv(home, base = process.env, platform = process.platform) {
+  const env = withoutAmbientCredentials(base, [], platform);
   env.GEMINI_HOME = home;
   env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
   return env;
@@ -305,7 +309,7 @@ async function readAllQuotas(binary, cwd = defaultCwd(), env = process.env, onPr
   for (const [index, { id, name }] of accounts.entries()) {
     try {
       const home = id === MAIN_ACCOUNT_ID ? undefined : accountHome(id, env);
-      const data = home && !hasSavedLogin(home) ? failure(`Not signed in. Run: oc-agy-acp login "${name}"`) : await runAgyQuota(binary, cwd, home, env);
+      const data = home && !hasSavedLogin(home) ? failure(`Not signed in. Run: oc-agy login "${name}"`) : await runAgyQuota(binary, cwd, home, env);
       accounts[index] = { id, name, data };
     } catch {
       accounts[index] = { id, name, data: failure("Could not read this account's folder.") };

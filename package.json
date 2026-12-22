@@ -1,16 +1,16 @@
 {
-  "name": "@ishrakr/oc-agy-acp",
-  "version": "0.8.0",
+  "name": "@ishrakr/oc-agy",
+  "version": "0.9.0",
   "description": "Run Google Antigravity as the agent in OpenCode through the official agy acp protocol, as an ACP client like T3 Code and Zed.",
   "author": "system1970",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ishrakr/oc-agy-acp.git"
+    "url": "https://github.com/ishrakr/oc-agy.git"
   },
-  "homepage": "https://github.com/ishrakr/oc-agy-acp#readme",
+  "homepage": "https://github.com/ishrakr/oc-agy#readme",
   "bugs": {
-    "url": "https://github.com/ishrakr/oc-agy-acp/issues"
+    "url": "https://github.com/ishrakr/oc-agy/issues"
   },
   "keywords": [
     "opencode",
@@ -54,6 +54,6 @@
     "vite-plugin-solid": "^2.11.0"
   },
   "bin": {
-    "oc-agy-acp": "./bin/oc-agy-acp.js"
+    "oc-agy": "./bin/oc-agy.js"
   }
 }

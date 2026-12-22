@@ -1037,7 +1037,7 @@ export class SessionBridgeManager {
     if (!this.account.home) return undefined
     const msg = err instanceof Error ? err.message : String(err)
     if (!/Authentication required|No browser is available|not (signed|logged) in|sign in/i.test(msg)) return undefined
-    return `The Antigravity account "${this.account.name}" is not signed in. Run \`oc-agy-acp login "${this.account.name}"\` in a terminal, then send your message again.`
+    return `The Antigravity account "${this.account.name}" is not signed in. Run \`oc-agy login "${this.account.name}"\` in a terminal, then send your message again.`
   }
 
   getState(sessionID: string): SessionPublicState {

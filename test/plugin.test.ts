@@ -876,7 +876,7 @@ describe("History sanitizer & single-provider sessions", () => {
       } as any)
       const parts = await readAllParts(res.stream)
       expect(parts.some((p) => p.type === "error")).toBe(false)
-      expect(parts.find((p) => p.type === "finish")?.providerMetadata?.["oc-agy-acp"]?.localStatus).toBe(true)
+      expect(parts.find((p) => p.type === "finish")?.providerMetadata?.["oc-agy"]?.localStatus).toBe(true)
     }
     expect(ensureCalls).toBe(0)
     const primary = { "x-opencode-session-id": "aux-sess", "x-opencode-request-kind": "primary" }
@@ -889,7 +889,7 @@ describe("History sanitizer & single-provider sessions", () => {
       { prompt, headers: primary, abortSignal: AbortSignal.abort() },
     ]) {
       const parts = await readAllParts((await lm.doStream(input as any)).stream)
-      expect(parts.at(-1).providerMetadata["oc-agy-acp"].localStatus).toBe(true)
+      expect(parts.at(-1).providerMetadata["oc-agy"].localStatus).toBe(true)
     }
     expect(ensureCalls).toBe(0)
     await bridge.disposeAll()
@@ -1090,7 +1090,7 @@ describe("History sanitizer & single-provider sessions", () => {
     const notice = lost.parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
     expect(notice).toContain(RESUME_LOST_NOTICE.trim())
     const noticeStart = lost.parts.find((p) => p.type === "text-start")
-    expect(noticeStart?.providerMetadata?.["oc-agy-acp"]?.localStatus).toBe(true)
+    expect(noticeStart?.providerMetadata?.["oc-agy"]?.localStatus).toBe(true)
 
     // A brand-new conversation has nothing to lose: no notice.
     const fresh = await run([{ role: "user", content: [{ type: "text", text: "Hello fresh thread" }] }], true)
@@ -2041,7 +2041,7 @@ describe("Session start races, resume and settling prompts", () => {
     expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("circuit_open")
     for (const p of parts) {
       if (p.type === "text-start" || p.type === "text-end" || p.type === "finish") {
-        expect((p as any).providerMetadata?.["oc-agy-acp"]?.localStatus).toBe(true)
+        expect((p as any).providerMetadata?.["oc-agy"]?.localStatus).toBe(true)
       }
     }
     await bridge.disposeAll()

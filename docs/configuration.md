@@ -10,7 +10,7 @@ Set in the plugin's entry in `opencode.json(c)`:
 {
   "plugins": [
     {
-      "package": "github:ishrakr/oc-agy-acp",
+      "package": "github:ishrakr/oc-agy",
       "options": { "authMethod": "oauth-personal" }
     }
   ]
@@ -42,16 +42,16 @@ The plugin removes the `ANTIGRAVITY_ACP_*` variables before launching `agy`; see
 
 | Provider ID | Name in OpenCode | Account |
 | :--- | :--- | :--- |
-| `oc-agy-acp` | Antigravity (ACP) | your normal `agy` login |
-| `oc-agy-acp-<id>` | Antigravity (&lt;name&gt;) | an extra account, `<id>` from its name (`Work` → `work`) |
+| `oc-agy` | Antigravity (ACP) | your normal `agy` login |
+| `oc-agy-<id>` | Antigravity (&lt;name&gt;) | an extra account, `<id>` from its name (`Work` → `work`) |
 
-Use these IDs in OpenCode settings that take a `provider/model`, such as `oc-agy-acp-work/gemini-4-hydrogen`. If an existing setting or session still selects `antigravity-acp` or `antigravity-acp-<id>`, select the equivalent model on the renamed provider for the same account. Sign-ins, saved Antigravity conversations, and the account bound to each session are kept.
+Use these IDs in OpenCode settings that take a `provider/model`, such as `oc-agy-work/gemini-4-hydrogen`. If an existing setting or session still selects an ID from before 0.9.0 (`oc-agy-acp`, `oc-agy-acp-<id>`, `antigravity-acp` or `antigravity-acp-<id>`), select the equivalent model on the renamed provider for the same account. Sign-ins, saved Antigravity conversations, and the account bound to each session are kept.
 
 ## Commands
 
 | Where | Command |
 | :--- | :--- |
-| Terminal | `oc-agy-acp list`, `add`, `login`, `logout`, `rename`, `remove`, `main on/off` ([details](./accounts.md#commands)) |
+| Terminal | `oc-agy list`, `add`, `login`, `logout`, `rename`, `remove`, `main on/off` ([details](./accounts.md#commands)) |
 | Chat | `/agy-reset`, `/agy-reload`, `/compact` ([details](./usage.md#slash-commands)) |
 
 ## Files

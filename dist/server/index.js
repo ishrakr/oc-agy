@@ -10688,7 +10688,8 @@ import os from "node:os";
 import path from "node:path";
 
 // src/account-ids.ts
-var MAIN_PROVIDER_ID = "oc-agy-acp";
+var MAIN_PROVIDER_ID = "oc-agy";
+var OLD_PROVIDER_ID = "oc-agy-acp";
 var MAIN_ACCOUNT_ID = "main";
 var STORAGE_PLUGIN_ID = "antigravity-acp";
 function isExtraAccountId(id) {
@@ -10698,12 +10699,18 @@ function isAntigravityProvider(providerID) {
   return accountIdOfProvider(providerID) !== null;
 }
 function accountProviderID(accountId) {
-  return accountId === MAIN_ACCOUNT_ID ? MAIN_PROVIDER_ID : `${MAIN_PROVIDER_ID}-${accountId}`;
+  if (accountId === MAIN_ACCOUNT_ID)
+    return MAIN_PROVIDER_ID;
+  const base = /^acp(-|$)/.test(accountId) ? OLD_PROVIDER_ID : MAIN_PROVIDER_ID;
+  return `${base}-${accountId}`;
+}
+function oldProviderIDs(accountId) {
+  return [OLD_PROVIDER_ID, STORAGE_PLUGIN_ID].map((base) => accountId === MAIN_ACCOUNT_ID ? base : `${base}-${accountId}`);
 }
 function accountIdOfProvider(providerID) {
   if (typeof providerID !== "string")
     return null;
-  for (const base of [MAIN_PROVIDER_ID, STORAGE_PLUGIN_ID]) {
+  for (const base of [OLD_PROVIDER_ID, MAIN_PROVIDER_ID, STORAGE_PLUGIN_ID]) {
     if (providerID === base)
       return MAIN_ACCOUNT_ID;
     if (providerID.startsWith(`${base}-`)) {
@@ -10791,12 +10798,16 @@ function withoutAmbientCredentials(base, keep = [], platform = process.platform)
     const name = platform === "win32" ? key.toUpperCase() : key;
     if (doomed.has(name) || name.startsWith("ANTIGRAVITY_ACP_") || name.startsWith("OPENCHAMBER_SERVICE_"))
       continue;
+    if (platform === "win32" && name === "AGY_CLI_DISABLE_AUTO_UPDATE")
+      continue;
     env[key] = value;
   }
+  if (platform === "win32")
+    env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
   return env;
 }
-function accountAgyEnv(home, base = process.env) {
-  const env = withoutAmbientCredentials(base);
+function accountAgyEnv(home, base = process.env, platform = process.platform) {
+  const env = withoutAmbientCredentials(base, [], platform);
   env.GEMINI_HOME = home;
   env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
   return env;
@@ -11446,7 +11457,7 @@ ${tail}` : ""}`));
     const result = await this.request("initialize", {
       protocolVersion: 1,
       clientCapabilities: { elicitation: { form: {} } },
-      clientInfo: { name: "acp-bridge", version: "0.8.0" }
+      clientInfo: { name: "acp-bridge", version: "0.9.0" }
     }, 15000);
     if (result?.protocolVersion !== 1) {
       throw new Error(`Unsupported Antigravity ACP version: ${result?.protocolVersion ?? "missing"}. Expected version 1.`);
@@ -13640,7 +13651,7 @@ class SessionBridgeManager {
     const msg = err instanceof Error ? err.message : String(err);
     if (!/Authentication required|No browser is available|not (signed|logged) in|sign in/i.test(msg))
       return;
-    return `The Antigravity account "${this.account.name}" is not signed in. Run \`oc-agy-acp login "${this.account.name}"\` in a terminal, then send your message again.`;
+    return `The Antigravity account "${this.account.name}" is not signed in. Run \`oc-agy login "${this.account.name}"\` in a terminal, then send your message again.`;
   }
   getState(sessionID) {
     const s = this.sessions.get(sessionID);
@@ -15289,8 +15300,7 @@ var src_default = define({
     }
     yield* ctx.provider.transform((editor) => {
       for (const id of accountIds) {
-        const legacyID = id === MAIN_ACCOUNT_ID ? STORAGE_PLUGIN_ID : `${STORAGE_PLUGIN_ID}-${id}`;
-        for (const providerID of [legacyID, accountProviderID(id)]) {
+        for (const providerID of [...oldProviderIDs(id), accountProviderID(id)]) {
           if (editor.get(providerID))
             editor.remove(providerID);
         }

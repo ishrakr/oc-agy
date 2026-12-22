@@ -28,7 +28,7 @@ jobs:
       - run: bun run test
       - run: bun run build
       - name: Committed bundles are up to date
-        run: git diff --exit-code -- dist bin/oc-agy-acp.js
+        run: git diff --exit-code -- dist bin/oc-agy.js
       - name: Tag must match package.json version
         run: |
           TAG="${GITHUB_REF_NAME#v}"
@@ -45,7 +45,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           notes="$(awk -v v="## ${GITHUB_REF_NAME#v}" 'index($0, v) == 1 {on=1; next} /^## / {on=0} on' CHANGELOG.md)"
-          gh release create "$GITHUB_REF_NAME" release/oc-agy-acp.zip release/oc-agy-acp.zip.sha256 \
+          gh release create "$GITHUB_REF_NAME" release/oc-agy.zip release/oc-agy.zip.sha256 \
             --title "$GITHUB_REF_NAME" --notes "${notes:-See CHANGELOG.md}" --verify-tag
       - run: npm install -g npm@latest
       - run: npm publish --provenance --access public

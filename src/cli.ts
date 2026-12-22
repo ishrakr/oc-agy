@@ -1,4 +1,4 @@
-// `oc-agy-acp`: add and sign in extra Antigravity accounts for the OpenCode
+// `oc-agy`: add and sign in extra Antigravity accounts for the OpenCode
 // plugin. Each account gets its own private folder and its own Google sign-in;
 // OpenCode shows it as its own provider, such as "Antigravity (Work)".
 import { spawn } from "node:child_process"
@@ -24,7 +24,7 @@ import {
 } from "./accounts.js"
 import { disablePlugin, enablePlugin, openCodeConfigPath } from "./opencode-config.js"
 
-const USAGE = `Usage: oc-agy-acp <command>
+const USAGE = `Usage: oc-agy <command>
 
   list                   Accounts, their OpenCode provider and whether they are signed in
   main on|off            Offer or stop offering your normal agy login ("Antigravity (ACP)")
@@ -48,7 +48,7 @@ function need(accounts: readonly AntigravityAccount[], query: string | undefined
   const account = findAccount(accounts, query)
   if (!account) {
     const names = accounts.map((a) => `"${a.name}"`).join(", ")
-    throw new CliError(`No account "${query}". ${names ? `Accounts: ${names}.` : "Add one with: oc-agy-acp add <name>"}`)
+    throw new CliError(`No account "${query}". ${names ? `Accounts: ${names}.` : "Add one with: oc-agy add <name>"}`)
   }
   return account
 }
@@ -115,7 +115,7 @@ async function main(argv: readonly string[]): Promise<number> {
         [
           "Main",
           MAIN_PROVIDER_ID,
-          mainEnabled ? "your normal agy login (~/.gemini)" : "off (oc-agy-acp main on)",
+          mainEnabled ? "your normal agy login (~/.gemini)" : "off (oc-agy main on)",
         ],
         ...accounts.map((a) => [
           a.name,
@@ -125,12 +125,12 @@ async function main(argv: readonly string[]): Promise<number> {
       ]
       const widths = [0, 1].map((i) => Math.max(...rows.map((r) => r[i].length)))
       for (const r of rows) console.log(`${r[0].padEnd(widths[0])}  ${r[1].padEnd(widths[1])}  ${r[2]}`)
-      if (accounts.length === 0) console.log("\nNo extra accounts yet. Add one with: oc-agy-acp add <name>")
+      if (accounts.length === 0) console.log("\nNo extra accounts yet. Add one with: oc-agy add <name>")
       return 0
     }
     case "main": {
       const value = args[0]
-      if (value !== "on" && value !== "off") throw new CliError("Usage: oc-agy-acp main on|off")
+      if (value !== "on" && value !== "off") throw new CliError("Usage: oc-agy main on|off")
       save(accounts, value === "on")
       console.log(
         value === "on"
@@ -153,7 +153,7 @@ async function main(argv: readonly string[]): Promise<number> {
       console.log(
         ok
           ? `\n"${name}" is signed in. Restart OpenCode, then pick a model under "Antigravity (${name})".`
-          : `\n"${name}" is not signed in yet. Run: oc-agy-acp login "${name}"`,
+          : `\n"${name}" is not signed in yet. Run: oc-agy login "${name}"`,
       )
       return ok ? 0 : 1
     }
@@ -172,7 +172,7 @@ async function main(argv: readonly string[]): Promise<number> {
       return 0
     }
     case "rename": {
-      if (args.length !== 2) throw new CliError('Usage: oc-agy-acp rename <name> <new name> (quote names with spaces)')
+      if (args.length !== 2) throw new CliError('Usage: oc-agy rename <name> <new name> (quote names with spaces)')
       const account = need(accounts, args[0])
       const name = validateAccountName(args[1])
       const clash = findAccount(accounts, name)

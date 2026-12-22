@@ -1,15 +1,17 @@
 // Turns the plugin on or off in OpenCode's global config, for the installers.
 // The installed plugin lives next to the config file, so the entry is the
-// relative path "./oc-agy-acp", which OpenCode resolves from that file.
+// relative path "./oc-agy", which OpenCode resolves from that file.
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-export const PLUGIN_DIR_NAME = "oc-agy-acp"
+export const PLUGIN_DIR_NAME = "oc-agy"
 export const PLUGIN_ENTRY = `./${PLUGIN_DIR_NAME}`
 const SCHEMA = "https://opencode.ai/config.json"
 // Entries from earlier install methods; a second copy would load the plugin twice.
-const LEGACY_ENTRY = /^(?:github:ishrakr\/oc-agy-acp|@ishrakr\/oc-agy-acp)(?:[#@].*)?$/
+const LEGACY_ENTRY = /^(?:(?:\.\/)?oc-agy-acp|(?:github:|@)ishrakr\/oc-agy(?:-acp)?(?:[#@].*)?)$/
+/** What the installers wrote before 0.9.0. */
+const OLD_PLUGIN_ENTRY = "./oc-agy-acp"
 
 export function openCodeConfigDir(env: NodeJS.ProcessEnv = process.env): string {
   const home = (process.platform === "win32" && env.USERPROFILE) || env.HOME || os.homedir()
@@ -59,14 +61,16 @@ function isOurs(entry: PluginEntry): boolean {
 
 export type ConfigChange = { readonly file: string; readonly changed: boolean; readonly message: string }
 
-/** Adds "./oc-agy-acp" to `plugins` (keeping options of an earlier entry) and drops older entries for this plugin. */
+/** Adds "./oc-agy" to `plugins` (keeping options of an earlier entry) and drops older entries for this plugin. */
 export function enablePlugin(file: string = openCodeConfigPath()): ConfigChange {
   return editPlugins(file, (plugins) => {
     const previous = plugins.find((entry) => isOurs(entry) && typeof entry === "object" && entry !== null && entry.options !== undefined)
     const options = typeof previous === "object" && previous !== null ? previous.options : undefined
-    const kept = plugins.filter((entry) => !isOurs(entry))
     const entry: PluginEntry = options === undefined ? PLUGIN_ENTRY : { package: PLUGIN_ENTRY, options }
-    return [...kept, entry]
+    const next = plugins.filter((entry) => !isOurs(entry))
+    const at = plugins.findIndex(isOurs)
+    next.splice(at < 0 ? next.length : at, 0, entry)
+    return next
   }, true)
 }
 
@@ -108,6 +112,11 @@ function editPlugins(file: string, edit: (plugins: PluginEntry[]) => PluginEntry
     const line = `\n  "plugins": ${JSON.stringify(after)},`
     fs.writeFileSync(file, `${original.slice(0, brace + 1)}${line}${original.slice(brace + 1)}`)
     return { file, changed: true, message: `Added "plugins" to ${file}.` }
+  }
+  const renamed = original.replaceAll(JSON.stringify(OLD_PLUGIN_ENTRY), JSON.stringify(PLUGIN_ENTRY))
+  if (JSON.stringify(JSON.parse(stripJsonc(renamed)).plugins) === JSON.stringify(after)) {
+    fs.writeFileSync(file, renamed)
+    return { file, changed: true, message: `Updated "plugins" in ${file}.` }
   }
   throw new Error(
     `${file} has comments or trailing commas, so it was left as it is. Set its "plugins" list to:\n  "plugins": ${JSON.stringify(after)}`,

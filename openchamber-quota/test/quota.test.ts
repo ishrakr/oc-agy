@@ -131,7 +131,7 @@ describe("every account", () => {
         ["work", "Work", true],
         ["spare", "Spare", false],
       ])
-      expect(result.accounts[2].data.error).toContain('oc-agy-acp login "Spare"')
+      expect(result.accounts[2].data.error).toContain('oc-agy login "Spare"')
       const calls = (await Bun.file(log).text()).trim().split("\n").sort()
       expect(calls).toHaveLength(2)
       const workHome = accountHome("work", env)

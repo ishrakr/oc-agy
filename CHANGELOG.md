@@ -2,6 +2,15 @@
 
 Versions of the plugin (`package.json`). The OpenChamber quota extension has its own version, noted where it changed.
 
+## 0.9.0 (2026-12-22)
+
+- Renamed everything from `oc-agy-acp` to `oc-agy`: the command, the plugin folder, the npm package (`@ishrakr/oc-agy`), the GitHub repository, the release zip and the provider IDs (`oc-agy`, `oc-agy-<id>`). The installer's settings are now `OC_AGY_VERSION` and `OC_AGY_NO_QUOTA`.
+- The installers remove the old `oc-agy-acp` command and plugin folder, move the entry in `opencode.json` to the new name with its options, and point OpenChamber's quota extension at the new folder. OpenChamber asks you to allow the extension's local service again.
+- Sign-ins, accounts, saved Antigravity conversations and the account bound to each session are kept. Select the model again under the new provider in sessions and settings that still use an old ID.
+- Antigravity can hand work to OpenCode child sessions through OpenCode's own `subagent` tool. See [Delegation](./docs/how-it-works.md#delegation).
+- Quota extension 3.2.0: the Windows fix below and the new command name.
+- Fixed: on Windows, a terminal window opened when the quota extension or a session started `agy`. It came from `agy`'s own background updater. The plugin and the quota extension now start `agy` with that updater off on Windows; run `agy update` to update it.
+
 ## 0.8.0 (2026-12-16)
 
 - One-line installers for Windows (`install.ps1`) and macOS/Linux (`install.sh`). They download a release zip, turn the plugin on in the global `opencode.json`, add the `oc-agy-acp` command and, with OpenChamber running, add the quota extension. No Node.js, admin rights or build step is needed.

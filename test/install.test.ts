@@ -23,13 +23,13 @@ describe("OpenCode config editing", () => {
   test("creates the global config when there is none", () => {
     const file = configFile()
     expect(enablePlugin(file).changed).toBe(true)
-    expect(read(file)).toEqual({ $schema: "https://opencode.ai/config.json", plugins: ["./oc-agy-acp"] })
+    expect(read(file)).toEqual({ $schema: "https://opencode.ai/config.json", plugins: ["./oc-agy"] })
   })
 
   test("adds the plugin and keeps every other setting and plugin", () => {
     const file = configFile(JSON.stringify({ model: "a/b", plugins: ["other-plugin"], providers: { x: { y: 1 } } }))
     enablePlugin(file)
-    expect(read(file)).toEqual({ model: "a/b", plugins: ["other-plugin", "./oc-agy-acp"], providers: { x: { y: 1 } } })
+    expect(read(file)).toEqual({ model: "a/b", plugins: ["other-plugin", "./oc-agy"], providers: { x: { y: 1 } } })
     expect(enablePlugin(file).changed).toBe(false)
   })
 
@@ -38,11 +38,20 @@ describe("OpenCode config editing", () => {
       plugins: ["github:ishrakr/oc-agy-acp#beb8af1", { package: "@ishrakr/oc-agy-acp", options: { authMethod: "gemini-api-key" } }, "keep-me"],
     }))
     enablePlugin(file)
-    expect(read(file).plugins).toEqual(["keep-me", { package: "./oc-agy-acp", options: { authMethod: "gemini-api-key" } }])
+    expect(read(file).plugins).toEqual([{ package: "./oc-agy", options: { authMethod: "gemini-api-key" } }, "keep-me"])
+  })
+
+  test("moves the entry of an oc-agy-acp install to the new name", () => {
+    const file = configFile(JSON.stringify({ plugins: ["./oc-agy-acp", "keep-me"] }))
+    enablePlugin(file)
+    expect(read(file).plugins).toEqual(["./oc-agy", "keep-me"])
+    const jsonc = configFile('{\n  // mine\n  "plugins": ["./oc-agy-acp", "x"],\n}\n', "opencode.jsonc")
+    enablePlugin(jsonc)
+    expect(fs.readFileSync(jsonc, "utf8")).toBe('{\n  // mine\n  "plugins": ["./oc-agy", "x"],\n}\n')
   })
 
   test("disable removes only this plugin", () => {
-    const file = configFile(JSON.stringify({ plugins: ["keep-me", "./oc-agy-acp", "github:ishrakr/oc-agy-acp"] }))
+    const file = configFile(JSON.stringify({ plugins: ["keep-me", "./oc-agy", "./oc-agy-acp", "github:ishrakr/oc-agy"] }))
     expect(disablePlugin(file).changed).toBe(true)
     expect(read(file).plugins).toEqual(["keep-me"])
     expect(disablePlugin(configFile()).changed).toBe(false)
@@ -53,12 +62,12 @@ describe("OpenCode config editing", () => {
     enablePlugin(file)
     const text = fs.readFileSync(file, "utf8")
     expect(text).toContain("// my model")
-    expect(read(file)).toEqual({ plugins: ["./oc-agy-acp"], model: "a/b" })
+    expect(read(file)).toEqual({ plugins: ["./oc-agy"], model: "a/b" })
   })
 
   test("refuses to rewrite a JSONC plugins list and says what to set", () => {
     const file = configFile('{\n  // mine\n  "plugins": ["x"],\n}\n', "opencode.jsonc")
-    expect(() => enablePlugin(file)).toThrow('"plugins": ["x","./oc-agy-acp"]')
+    expect(() => enablePlugin(file)).toThrow('"plugins": ["x","./oc-agy"]')
     expect(fs.readFileSync(file, "utf8")).toContain("// mine")
   })
 
@@ -92,20 +101,20 @@ describe("committed server bundle", () => {
     })
     expect(result.status).toBe(0)
     const python = process.platform === "win32" ? "python" : "python3"
-    const listing = spawnSync(python, ["-c", "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; print('\\n'.join(z.namelist()))", path.join(out, "oc-agy-acp.zip")], { encoding: "utf8" })
+    const listing = spawnSync(python, ["-c", "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; print('\\n'.join(z.namelist()))", path.join(out, "oc-agy.zip")], { encoding: "utf8" })
     if (listing.error) return // no Python on this runner
     expect(listing.status).toBe(0)
     const files = listing.stdout.trim().split(/\r?\n/)
     for (const file of [
-      "oc-agy-acp/package.json",
-      "oc-agy-acp/dist/server/index.js",
-      "oc-agy-acp/dist/server/rpc.js",
-      "oc-agy-acp/dist/gui-experimental.cjs",
-      "oc-agy-acp/bin/oc-agy-acp.js",
-      "oc-agy-acp/openchamber-quota/package.json",
-      "oc-agy-acp/openchamber-quota/service/main.js",
-      "oc-agy-acp/openchamber-quota/status/main.js",
+      "oc-agy/package.json",
+      "oc-agy/dist/server/index.js",
+      "oc-agy/dist/server/rpc.js",
+      "oc-agy/dist/gui-experimental.cjs",
+      "oc-agy/bin/oc-agy.js",
+      "oc-agy/openchamber-quota/package.json",
+      "oc-agy/openchamber-quota/service/main.js",
+      "oc-agy/openchamber-quota/status/main.js",
     ]) expect(files).toContain(file)
-    expect(files.some((f) => f.startsWith("oc-agy-acp/src/") || f.includes("node_modules"))).toBe(false)
+    expect(files.some((f) => f.startsWith("oc-agy/src/") || f.includes("node_modules"))).toBe(false)
   })
 })

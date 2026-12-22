@@ -1,7 +1,7 @@
 // Extra Antigravity accounts, as in T3 Code: each Google account signs in to
 // its own private folder and appears in OpenCode as its own provider. You pick
 // the account per session by picking its models; nothing switches accounts on
-// its own. Node built-ins only: the `oc-agy-acp` command and the OpenChamber
+// its own. Node built-ins only: the `oc-agy` command and the OpenChamber
 // quota extension bundle this file too.
 import fs from "node:fs"
 import os from "node:os"
@@ -83,7 +83,7 @@ export function readRegistry(env: NodeJS.ProcessEnv = process.env) {
 
 /**
  * Whether the main provider (your normal agy login in ~/.gemini) is offered.
- * On unless turned off with `oc-agy-acp main off`.
+ * On unless turned off with `oc-agy main off`.
  */
 export function mainAccountEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return readRegistry(env).mainEnabled
@@ -108,7 +108,7 @@ export function writeAccounts(
   try {
     const current = readRegistry(env)
     if (expected && JSON.stringify(expected) !== JSON.stringify(current)) {
-      throw new Error("The account list changed. Check oc-agy-acp list and try again.")
+      throw new Error("The account list changed. Check oc-agy list and try again.")
     }
     const active = new Set(accounts.map((a) => a.id))
     if (current.retired.some((id) => active.has(id))) throw new Error("Cannot reuse a removed account ID")
@@ -188,6 +188,10 @@ export const AMBIENT_CREDENTIAL_ENV_KEYS: readonly string[] = [
  * A copy of `base` without ambient Google credentials, the plugin's own
  * ANTIGRAVITY_ACP_* settings and OpenChamber's service token: agy only gets
  * the sign-in it was chosen to use. Windows matches names case-insensitively.
+ *
+ * On Windows it also turns off agy's background updater, whose `agy --version`
+ * child opens a visible console window that `windowsHide` can't reach. agy
+ * accepts only the literal "true".
  */
 export function withoutAmbientCredentials(
   base: NodeJS.ProcessEnv,
@@ -199,8 +203,10 @@ export function withoutAmbientCredentials(
   for (const [key, value] of Object.entries(base)) {
     const name = platform === "win32" ? key.toUpperCase() : key
     if (doomed.has(name) || name.startsWith("ANTIGRAVITY_ACP_") || name.startsWith("OPENCHAMBER_SERVICE_")) continue
+    if (platform === "win32" && name === "AGY_CLI_DISABLE_AUTO_UPDATE") continue
     env[key] = value
   }
+  if (platform === "win32") env.AGY_CLI_DISABLE_AUTO_UPDATE = "true"
   return env
 }
 
@@ -208,8 +214,12 @@ export function withoutAmbientCredentials(
  * Keeps the account's Google login in a file in its own folder, through agy's
  * own setting, instead of the OS keyring entry every account would share.
  */
-export function accountAgyEnv(home: string, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env = withoutAmbientCredentials(base)
+export function accountAgyEnv(
+  home: string,
+  base: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const env = withoutAmbientCredentials(base, [], platform)
   env.GEMINI_HOME = home
   env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"
   return env
