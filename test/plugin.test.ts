@@ -19,6 +19,7 @@ import {
   API_ERROR_ABORT_PATTERN,
   buildThinAcpPromptBlocks,
   hasNonAcpAssistantHistory,
+  isApiErrorReply,
   isSyntheticRestartAfterError,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
@@ -744,6 +745,9 @@ describe("History sanitizer & single-provider sessions", () => {
       true,
     )
     expect(API_ERROR_ABORT_PATTERN.test("Normal response chunk")).toBe(false)
+    expect(isApiErrorReply("⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)")).toBe(true)
+    expect(isApiErrorReply("⚠ 5-hour third-party usage limit reached. Resets in 4h57m8s.")).toBe(true)
+    expect(isApiErrorReply("gRPC returns PERMISSION_DENIED (code 403) here")).toBe(false)
   })
 
   test("thin prompt blocks send ONLY the raw latest human prompt (zero replay)", () => {
@@ -781,7 +785,7 @@ describe("History sanitizer & single-provider sessions", () => {
           role: "user",
           content: [
             { type: "text", text: "Look at this" },
-            { type: "file", data: `data:image/png;base64,${Buffer.from("imgbytes").toString("base64")}`, mediaType: "image/png", filename: "shot.png" },
+            { type: "file", data: `data:image/png;charset=utf-8;base64,${Buffer.from("imgbytes").toString("base64")}`, mediaType: "image/png", filename: "shot.png" },
           ],
         },
       ] as any,
@@ -1532,12 +1536,12 @@ describe("History sanitizer & single-provider sessions", () => {
     expect(parts.some((p) => p.type === "error")).toBe(false)
     expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("api_error_halted")
 
-    // Global path kills the proc, clears the session id + storage.
+    // Global path kills the proc and keeps the stored conversation for a later resume.
     const s = (bridge as any).getOrCreateSession("ses-fatal-1")
     expect(s.proc).toBeUndefined()
     expect(s.acpSessionId).toBeUndefined()
     expect(factoryCalls[0].isClosed).toBe(true)
-    expect(await (bridge as any).runStorageGet("ses-fatal-1")).toBeUndefined()
+    expect(await (bridge as any).runStorageGet("ses-fatal-1")).toBe("acp-fatal-1")
     expect(bridge.getState("ses-fatal-1").cooldownUntil).toBeGreaterThan(Date.now())
 
     // Global cooldown blocks every pool — the turn never reaches prompt.
@@ -1804,6 +1808,113 @@ describe("Session start races, resume and settling prompts", () => {
     await bridge.disposeAll()
   })
 
+  test("unused processes stop after the idle timeout and resume the same conversation", async () => {
+    const SESSION_ID = "ses-idle-stop"
+    const procs: any[] = []
+    const resumed: string[] = []
+    let releaseDispose!: () => void
+    const disposeGate = new Promise<void>((resolve) => { releaseDispose = resolve })
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", {
+      createProc: () => {
+        const fake = makeIdleFakeProc()
+        const dispose = fake.dispose
+        if (procs.length === 0) fake.dispose = async () => { await dispose(); await disposeGate }
+        fake.resumeSession = async (params: any) => {
+          resumed.push(params.sessionId)
+          return { sessionId: params.sessionId }
+        }
+        procs.push(fake)
+        return fake as any
+      },
+    })
+    const b = bridge as any
+    const s = b.getOrCreateSession(SESSION_ID)
+    const { acpSessionId } = await b.ensureAcpSession(s)
+    const minute = 60_000
+
+    await b.stopIdleProcesses(0)
+    await b.stopIdleProcesses(4 * minute)
+    expect(procs[0].disposed).toBe(false)
+
+    // Work in progress is never stopped and restarts the countdown.
+    for (const busy of [
+      { activeTurn: { bufferedParts: [] } }, { foregroundCount: 1 },
+      { compactOutput: [] }, { settlingPrompt: Promise.resolve() },
+    ]) {
+      Object.assign(s, busy)
+      await b.stopIdleProcesses(60 * minute)
+      expect(procs[0].disposed).toBe(false)
+      for (const key of Object.keys(busy)) s[key] = undefined
+    }
+    await b.stopIdleProcesses(61 * minute)
+    expect(procs[0].disposed).toBe(false)
+
+    const stopping = b.stopIdleProcesses(66 * minute)
+    expect(procs[0].disposed).toBe(true)
+    const next = b.ensureAcpSession(s)
+    await new Promise((r) => setTimeout(r, 10))
+    expect(procs).toHaveLength(1)
+    releaseDispose()
+    await stopping
+    expect((await next).acpSessionId).toBe(acpSessionId)
+    expect(resumed).toEqual([acpSessionId])
+    expect(procs[1].disposed).toBe(false)
+    await bridge.disposeAll()
+  })
+
+  test("a resume error that isn't about the session keeps the conversation", async () => {
+    const SESSION_ID = "ses-resume-timeout"
+    const ctx = makeMockCtx({ [`antigravity-acp:session:${SESSION_ID}`]: "acp-kept" })
+    let fail = true
+    const procs: any[] = []
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", {
+      createProc: () => {
+        const fake = makeIdleFakeProc()
+        fake.resumeSession = async (params: any) => {
+          if (fail) throw new Error("ACP request session/resume timed out after 20000ms")
+          return { sessionId: params.sessionId }
+        }
+        procs.push(fake)
+        return fake as any
+      },
+    })
+    const send = async () => {
+      const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+        headers: { "x-opencode-session-id": SESSION_ID, "x-opencode-request-kind": "primary" },
+      } as any)
+      return readAllParts(res.stream)
+    }
+    const failed = await send()
+    expect(failed.at(-1).finishReason.raw).toBe("setup_failed")
+    expect(failed.find((p) => p.type === "text-delta").delta).toContain("/agy-reset")
+    expect(procs[0].disposed).toBe(true)
+    expect(await (bridge as any).runStorageGet(SESSION_ID)).toBe("acp-kept")
+    fail = false
+    expect((await send()).at(-1).finishReason.raw).toBe("end_turn")
+    expect(bridge.getState(SESSION_ID).acpSessionId).toBe("acp-kept")
+    await bridge.disposeAll()
+  })
+
+  test("agy's title replaces automatic titles, never the user's", async () => {
+    let title: string | undefined = "New session - 2026-12-23T09:00:00.000Z"
+    const ctx = makeMockCtx()
+    ctx.session.get = () => Effect.succeed({ title })
+    ctx.session.update = (input: any) => Effect.sync(() => { title = input.title })
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir") as any
+    const s = bridge.getOrCreateSession("ses-title")
+    await bridge.applyTitle(s, "From agy")
+    expect(title).toBe("From agy")
+    title = "First message"
+    bridge.noteAutoTitle("ses-title", title)
+    await bridge.applyTitle(s, "Better title")
+    expect(title).toBe("Better title")
+    title = "My name"
+    await bridge.applyTitle(s, "Another")
+    expect(title).toBe("My name")
+    await bridge.disposeAll()
+  })
+
   test("a warm that loses the resume shows the notice on the first turn only", async () => {
     const SESSION_ID = "ses-resume-warm"
     const ctx = makeMockCtx({ [`antigravity-acp:session:${SESSION_ID}`]: "acp-stale" })
@@ -1815,7 +1926,7 @@ describe("Session start races, resume and settling prompts", () => {
           return Promise.resolve({ stopReason: "end_turn" })
         })
         fake.resumeSession = async () => {
-          throw new Error("session gone")
+          throw new Error("Failed to read session acp-stale; retry, or load it with session/load (ACP code -32603)")
         }
         return fake as any
       },
@@ -2437,7 +2548,7 @@ describe("Attachment decoding, cooldown rechecks and warm restarts", () => {
       authenticate: async () => ({}),
       newSession: async () => ({ sessionId: "acp-fresh-restart" }),
       resumeSession: async () => {
-        throw new Error("session gone")
+        throw new Error("Failed to read session acp-stale; retry, or load it with session/load (ACP code -32603)")
       },
       setModel: async () => {},
       setMode: async () => {},

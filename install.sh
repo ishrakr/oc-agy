@@ -66,7 +66,11 @@ mkdir -p "$config_dir"
 if [ -e "$target" ]; then
   mv "$target" "$work/previous"
 fi
-mv "$work/out/oc-agy" "$target"
+if ! mv "$work/out/oc-agy" "$target"; then
+  rm -rf "$target"
+  if [ -e "$work/previous" ]; then mv "$work/previous" "$target"; fi
+  die "Could not install into $target; the earlier copy was kept."
+fi
 chmod +x "$target/bin/oc-agy.js"
 note "Installed version $(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$target/package.json" | head -n 1)."
 

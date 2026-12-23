@@ -12130,6 +12130,9 @@ function antigravityEntry(record) {
   return;
 }
 var API_ERROR_ABORT_PATTERN = /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\((?:ACP )?code (?:429|403)\)|PERMISSION_DENIED/i;
+function isApiErrorReply(text) {
+  return /^\s*(?:⚠|API error \(attempt \d+\))/.test(text) && (API_ERROR_ABORT_PATTERN.test(text) || /usage limit reached/i.test(text));
+}
 function truncateText(text, maxLen = 6000) {
   if (text.length <= maxLen)
     return text;
@@ -12364,7 +12367,7 @@ function fileDataToBase64(data) {
   }
   if (typeof data === "string") {
     if (data.startsWith("data:")) {
-      const match = /^data:[^;]+;base64,(.*)$/s.exec(data);
+      const match = /^data:[^,]*;base64,(.*)$/s.exec(data);
       if (!match)
         return;
       const payload = match[1];
@@ -13055,6 +13058,10 @@ var REWIND_NOTICE = `Messages in this session were rewound or edited, so Antigra
 var RESUME_LOST_NOTICE = `Antigravity could not resume the earlier conversation in this session, so it started a new one and doesn't see the earlier messages. Start a new session to keep the conversation in one place.
 
 `;
+var DEFAULT_TITLE = /^(New session|Child session) - \d{4}-\d{2}-\d{2}T[\d:.]+Z$/;
+function isSessionGone(err) {
+  return /\(ACP code -(?:32002|32601)\)|failed to read session/i.test(String(err));
+}
 function trackPrompt(s, pending) {
   const settled = () => {
     if (s.settlingPrompt === tracked)
@@ -13109,6 +13116,8 @@ async function deleteSessionData(ctx, sessionID, accountIds, bridges) {
 }
 var MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000;
 var MAX_IDLE_WARMED_SESSIONS = 2;
+var IDLE_PROCESS_TIMEOUT_MS = 5 * 60 * 1000;
+var IDLE_SWEEP_INTERVAL_MS = 60 * 1000;
 var COOLDOWN_BUCKETS = ["global", "claude-gpt", "gemini", "other"];
 var SETTLING_PROMPT_TIMEOUT_MS = 2000;
 var COMPACT_TIMEOUT_MS = 5 * 60000;
@@ -13239,6 +13248,7 @@ class SessionBridgeManager {
   warmSpare;
   warmSpareLock;
   warmedIdleSessions = [];
+  idleSweepTimer;
   attachmentsDir;
   constructor(ctx, defaultCwd, options) {
     this.ctx = ctx;
@@ -13262,6 +13272,8 @@ class SessionBridgeManager {
       auth: this.auth,
       ...this.account.home ? { accountHome: this.account.home } : {}
     });
+    this.idleSweepTimer = setInterval(() => void this.stopIdleProcesses(), IDLE_SWEEP_INTERVAL_MS);
+    this.idleSweepTimer.unref?.();
   }
   async sessionOwner(sessionID, claim) {
     const owner = await runPromise2(this.ctx.storage.get(`antigravity-acp:owner:${sessionID}`));
@@ -13449,7 +13461,6 @@ class SessionBridgeManager {
       s.acpSessionId = undefined;
       s.lastModelId = undefined;
       s.settlingPrompt = undefined;
-      this.runStorageRemove(s.sessionID);
       proc.killImmediate();
     }
     return bucket;
@@ -13616,29 +13627,49 @@ class SessionBridgeManager {
     while (this.warmedIdleSessions.length > MAX_IDLE_WARMED_SESSIONS) {
       const victimID = this.warmedIdleSessions.find((id) => {
         const v = this.sessions.get(id);
-        return !!v && !v.activeTurn && !v.startLock && !(v.foregroundCount && v.foregroundCount > 0) && v.proc && !v.proc.isClosed;
+        return !!v && !v.activeTurn && !v.startLock && !v.resetLock && !(v.foregroundCount && v.foregroundCount > 0) && v.proc && !v.proc.isClosed;
       });
       if (!victimID)
         break;
       const victim = this.sessions.get(victimID);
-      if (!victim || victim.activeTurn || victim.startLock || victim.foregroundCount && victim.foregroundCount > 0)
+      if (!victim || victim.activeTurn || victim.startLock || victim.resetLock || victim.foregroundCount && victim.foregroundCount > 0)
         break;
       this.untrackWarmedIdle(victimID);
       try {
-        const proc = victim.proc;
-        if (proc) {
-          this.intentionallyDisposed.add(proc);
-          this.activeProcs.delete(proc);
-          if (victim.proc === proc)
-            victim.proc = undefined;
-          if (!proc.isClosed) {
-            try {
-              await proc.dispose();
-            } catch {}
-          }
-        }
+        if (victim.proc)
+          await this.stopProcess(victim, victim.proc);
       } catch {}
     }
+  }
+  async stopIdleProcesses(now = Date.now()) {
+    if (this.disposed)
+      return;
+    const stops = [];
+    for (const s of this.sessions.values()) {
+      const proc = s.proc;
+      if (!proc || proc.isClosed || !s.acpSessionId || s.activeTurn || s.startLock || s.resetLock || s.foregroundCount || s.compactOutput || s.settlingPrompt || s.deliveryWrite) {
+        s.idleSince = undefined;
+        continue;
+      }
+      s.idleSince ??= now;
+      if (now - s.idleSince < IDLE_PROCESS_TIMEOUT_MS)
+        continue;
+      s.idleSince = undefined;
+      this.untrackWarmedIdle(s.sessionID);
+      stops.push(this.stopProcess(s, proc));
+    }
+    await Promise.all(stops);
+  }
+  stopProcess(s, proc) {
+    this.intentionallyDisposed.add(proc);
+    s.proc = undefined;
+    const stop = proc.dispose().catch(() => {}).finally(() => {
+      this.activeProcs.delete(proc);
+      if (s.resetLock === stop)
+        s.resetLock = undefined;
+    });
+    s.resetLock = stop;
+    return stop;
   }
   untrackWarmedIdle(sessionID) {
     const idx = this.warmedIdleSessions.indexOf(sessionID);
@@ -13751,6 +13782,7 @@ class SessionBridgeManager {
     }
     const output = [];
     s.compactOutput = output;
+    s.idleSince = undefined;
     try {
       return await this.runCompaction(s, output, modelID);
     } finally {
@@ -13804,7 +13836,7 @@ class SessionBridgeManager {
         proc.notifyCancel(acpSessionId);
         return { ok: false, text: "Antigravity did not finish compacting in time; it was cancelled." };
       }
-      if (result?.stopReason === "refusal" || API_ERROR_ABORT_PATTERN.test(said)) {
+      if (result?.stopReason === "refusal" || output.some(isApiErrorReply)) {
         this.recordApiFailure(s, said || "quota exhausted (stop reason: refusal)", model);
         return { ok: false, text: `Antigravity did not compact: ${said || "the model quota is exhausted"}` };
       }
@@ -13912,6 +13944,7 @@ ${said}` : "Antigravity compacted its conversation." };
   }
   async disposeAll() {
     this.disposed = true;
+    clearInterval(this.idleSweepTimer);
     const warmLock = this.warmSpareLock;
     if (warmLock) {
       try {
@@ -14108,6 +14141,11 @@ ${said}` : "Antigravity compacted its conversation." };
           } catch (err) {
             if (API_ERROR_ABORT_PATTERN.test(String(err)))
               throw err;
+            if (!this.disposed && s.startGeneration === startGeneration && !isSessionGone(err)) {
+              const reason = (err instanceof Error ? err.message : String(err)).split(`
+`)[0];
+              throw new Error(`Could not resume the Antigravity conversation (${reason}). Send your message again to retry, or run /agy-reset to start over.`);
+            }
             res = undefined;
           }
           if (s.startGeneration !== startGeneration)
@@ -14523,14 +14561,28 @@ ${said}` : "Antigravity compacted its conversation." };
       ctrl.close();
     } catch {}
   }
+  noteAutoTitle(sessionID, title) {
+    this.getOrCreateSession(sessionID).autoTitle = title;
+  }
+  async applyTitle(s, title) {
+    if (s.titleUpdating || s.autoTitle === title)
+      return;
+    s.titleUpdating = true;
+    try {
+      const info = await runPromise2(this.ctx.session.get({ sessionID: s.sessionID }));
+      const current = info?.title;
+      if (current && current !== s.autoTitle && !DEFAULT_TITLE.test(current))
+        return;
+      await runPromise2(this.ctx.session.update({ sessionID: s.sessionID, title }));
+      s.autoTitle = title;
+    } catch {} finally {
+      s.titleUpdating = false;
+    }
+  }
   handleAcpUpdate(s, update) {
     const kind = update.sessionUpdate;
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
-      const title = update.title.trim();
-      if (s.lastTitleSent !== title) {
-        s.lastTitleSent = title;
-        runFork2(this.ctx.session.update({ sessionID: s.sessionID, title }).pipe(catch_2(() => void_3)));
-      }
+      this.applyTitle(s, update.title.trim());
       return;
     }
     if (kind === "current_mode_update") {
@@ -14593,7 +14645,7 @@ ${said}` : "Antigravity compacted its conversation." };
       const text = update.content?.text;
       if (typeof text !== "string" || text.length === 0)
         return;
-      if (API_ERROR_ABORT_PATTERN.test(text)) {
+      if (isApiErrorReply(text)) {
         turn.abortedOnApiError = true;
         const bucket = this.recordApiFailure(s, text, s.lastModelId ?? "");
         if (bucket === "global") {
@@ -14945,6 +14997,7 @@ ${JSON.stringify(rawInput)}`);
         }
         bridge.untrackWarmedIdle(sessionID);
         s.foregroundCount = (s.foregroundCount ?? 0) + 1;
+        s.idleSince = undefined;
         try {
           if (!await bridge.ownsSession(sessionID, true)) {
             return { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") };
@@ -14971,6 +15024,7 @@ ${JSON.stringify(rawInput)}`);
                 s.proc = undefined;
                 s.acpSessionId = undefined;
                 s.lastModelId = undefined;
+                s.pendingResumeLost = true;
                 s.lastError = "Previous Antigravity prompt did not settle in time; started a fresh session.";
                 await bridge.runStorageRemove(sessionID);
                 try {
@@ -15339,8 +15393,10 @@ var src_default = define({
         if (input.result)
           return;
         const derived = summarizeTitleFromMessages(input.messages);
-        if (derived)
-          input.result = derived;
+        if (!derived)
+          return;
+        input.result = derived;
+        b.noteAutoTitle(input.sessionID, derived);
       }), { providerID });
       yield* ctx.session.hook("compaction", (input) => promise2(async () => {
         if (input.result)

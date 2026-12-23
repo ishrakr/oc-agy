@@ -81,7 +81,11 @@ try {
     if (Test-Path $Target) {
         $old = "$Target.old-" + [guid]::NewGuid().ToString('N').Substring(0, 8)
         Move-Item $Target $old
-        Move-Item $staged $Target
+        try { Move-Item $staged $Target } catch {
+            Remove-Item $Target -Recurse -Force -ErrorAction SilentlyContinue
+            Move-Item $old $Target
+            throw
+        }
         Remove-Item $old -Recurse -Force -ErrorAction SilentlyContinue
     } else {
         Move-Item $staged $Target

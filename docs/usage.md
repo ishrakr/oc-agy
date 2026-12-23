@@ -61,7 +61,7 @@ When `agy` asks you something (its `ask_question` tool or a multiple-choice prom
 | `/agy-reload` | Reads the current account's models and reasoning efforts from `agy` again and reloads the providers. |
 | `/compact` | Antigravity compacts its own conversation (see below). |
 
-OpenCode-generated titles are taken from your first message instead of costing an `agy` turn.
+OpenCode-generated titles are taken from your first message instead of costing an `agy` turn. `agy` may replace them with its own title, but never one you set.
 
 ## Compaction
 
@@ -116,7 +116,7 @@ Antigravity refuses a session with another provider's replies. The first interac
 
 ## Resuming
 
-The Antigravity session ID is saved per OpenCode session, so after a restart the next message resumes the same Antigravity conversation with `session/resume`. Earlier turns are never sent again. If `agy` can't resume, the plugin starts a new session and says so in the reply.
+The Antigravity session ID is saved per OpenCode session, so after a restart the next message resumes the same Antigravity conversation with `session/resume`. Earlier turns are never sent again. If `agy` can no longer read that conversation, the plugin starts a new one and says so in the reply. After any other error, such as a timeout, it keeps the conversation: send the message again to retry.
 
 ## Quota errors and cooldowns
 

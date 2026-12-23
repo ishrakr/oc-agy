@@ -19,6 +19,15 @@ function antigravityEntry(record: unknown): unknown {
 export const API_ERROR_ABORT_PATTERN =
   /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\((?:ACP )?code (?:429|403)\)|PERMISSION_DENIED/i
 
+/**
+ * Whether a reply chunk is agy's own error notice ("⚠ Individual quota
+ * reached...") rather than an answer that only mentions such an error.
+ */
+export function isApiErrorReply(text: string): boolean {
+  return /^\s*(?:⚠|API error \(attempt \d+\))/.test(text) &&
+    (API_ERROR_ABORT_PATTERN.test(text) || /usage limit reached/i.test(text))
+}
+
 function truncateText(text: string, maxLen = 6000): string {
   if (text.length <= maxLen) return text
   return `${text.slice(0, maxLen)}\n... [truncated ${text.length - maxLen} chars]`
@@ -295,7 +304,7 @@ function fileDataToBase64(data: Uint8Array | string | URL): string | undefined {
     // is not trusted: the captured payload must itself be valid non-empty
     // base64 (no whitespace, padded length, base64 alphabet only).
     if (data.startsWith("data:")) {
-      const match = /^data:[^;]+;base64,(.*)$/s.exec(data)
+      const match = /^data:[^,]*;base64,(.*)$/s.exec(data)
       if (!match) return undefined
       const payload = match[1]
       if (!payload || payload.length === 0) return undefined

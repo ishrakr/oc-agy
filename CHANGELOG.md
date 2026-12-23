@@ -2,6 +2,16 @@
 
 Versions of the plugin (`package.json`). The OpenChamber quota extension has its own version, noted where it changed.
 
+## Unreleased
+
+- Fixed: every session that had run a turn kept its `agy` processes until OpenCode stopped, so finished child sessions could use up the machine's memory. A session's process now stops after about five minutes without a turn, and the next message resumes the same conversation.
+- Fixed: a timeout, sign-in problem or other passing error while resuming replaced the Antigravity conversation with an empty one. The conversation is now kept and the reply says how to retry. A new one starts only when `agy` can't read the old one.
+- Fixed: a permission error (`code 403`) forgot the session's Antigravity conversation, and a stuck turn replaced it without saying so. The first now resumes after the pause; the second shows a notice.
+- Fixed: a reply that only mentioned an error such as `PERMISSION_DENIED` stopped the turn and paused the account. Only `agy`'s own error notices do now, including "usage limit reached", which was missed before.
+- Fixed: `agy`'s session titles replaced a title you had set yourself.
+- Fixed: attachments whose data URI has extra parameters were dropped, and the config editor misread strings containing `,]` or `,}`.
+- Fixed: a failed file move during an installer update could leave no plugin installed. The earlier copy is now put back.
+
 ## 0.9.0 (2026-12-22)
 
 - Renamed everything from `oc-agy-acp` to `oc-agy`: the command, the plugin folder, the npm package (`@ishrakr/oc-agy`), the GitHub repository, the release zip and the provider IDs (`oc-agy`, `oc-agy-<id>`). The installer's settings are now `OC_AGY_VERSION` and `OC_AGY_NO_QUOTA`.

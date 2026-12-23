@@ -315,6 +315,7 @@ function openCodeConfigPath(dir = openCodeConfigDir()) {
 }
 function stripJsonc(text) {
   let out = "";
+  let lastComma = -1;
   for (let i = 0;i < text.length; i++) {
     const ch = text[i];
     if (ch === '"') {
@@ -322,6 +323,7 @@ function stripJsonc(text) {
       while (j < text.length && text[j] !== '"')
         j += text[j] === "\\" ? 2 : 1;
       out += text.slice(i, j + 1);
+      lastComma = -1;
       i = j;
     } else if (ch === "/" && text[i + 1] === "/") {
       while (i < text.length && text[i] !== `
@@ -333,10 +335,16 @@ function stripJsonc(text) {
       const end = text.indexOf("*/", i + 2);
       i = end < 0 ? text.length : end + 1;
     } else {
+      if ((ch === "}" || ch === "]") && lastComma >= 0)
+        out = out.slice(0, lastComma) + out.slice(lastComma + 1);
+      if (ch === ",")
+        lastComma = out.length;
+      else if (!/\s/.test(ch))
+        lastComma = -1;
       out += ch;
     }
   }
-  return out.replace(/,(\s*[}\]])/g, "$1");
+  return out;
 }
 function entryTarget(entry) {
   if (typeof entry === "string")

@@ -72,6 +72,7 @@ describe("OpenCode config editing", () => {
   })
 
   test("leaves URLs with // inside strings alone", () => {
+    expect(JSON.parse(stripJsonc('{"a": "x,]", "b": [1, /* c */ ], }'))).toEqual({ a: "x,]", b: [1] })
     expect(JSON.parse(stripJsonc('{"$schema": "https://opencode.ai/config.json"}'))).toEqual({
       $schema: "https://opencode.ai/config.json",
     })

@@ -32,6 +32,7 @@ The plugin adds a private `--add-dir` workspace containing a `PreToolUse` deny h
 
 - `agy acp` starts only for sessions on an Antigravity model, when you select the model or send the first message.
 - Each account bridge keeps at most two idle pre-started sessions. Older processes are stopped and their session IDs kept for resumption.
+- A session's process is stopped after about five minutes without a turn. The next message starts it again and resumes the same Antigravity conversation. Commands `agy` left running in the background, such as a dev server, stop with it.
 - Stop, `Esc`, a failed turn, session deletion and plugin unload stop or cancel the process cleanly, including its child processes.
 - Unloading the plugin in the middle of a turn ends the turn without a retryable error, so OpenCode doesn't loop.
 

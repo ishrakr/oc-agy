@@ -27,12 +27,14 @@ export function openCodeConfigPath(dir: string = openCodeConfigDir()): string {
 /** JSON with comments and trailing commas removed; strings are left alone. */
 export function stripJsonc(text: string): string {
   let out = ""
+  let lastComma = -1
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]
     if (ch === '"') {
       let j = i + 1
       while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1
       out += text.slice(i, j + 1)
+      lastComma = -1
       i = j
     } else if (ch === "/" && text[i + 1] === "/") {
       while (i < text.length && text[i] !== "\n") i++
@@ -41,10 +43,13 @@ export function stripJsonc(text: string): string {
       const end = text.indexOf("*/", i + 2)
       i = end < 0 ? text.length : end + 1
     } else {
+      if ((ch === "}" || ch === "]") && lastComma >= 0) out = out.slice(0, lastComma) + out.slice(lastComma + 1)
+      if (ch === ",") lastComma = out.length
+      else if (!/\s/.test(ch)) lastComma = -1
       out += ch
     }
   }
-  return out.replace(/,(\s*[}\]])/g, "$1")
+  return out
 }
 
 type PluginEntry = string | { package?: unknown; options?: unknown; [key: string]: unknown }

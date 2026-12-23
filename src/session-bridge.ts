@@ -36,6 +36,7 @@ import {
   buildThinAcpPromptBlocks,
   extractToolResultsFromPrompt,
   hasNonAcpAssistantHistory,
+  isApiErrorReply,
   isLocalStatusMessage,
   latestUserTurn,
   isSyntheticRestartAfterError,
@@ -179,7 +180,9 @@ interface BridgeSession {
   proc?: AcpProcess
   lastModelId?: string
   lastError: string | null
-  lastTitleSent?: string
+  /** The title the plugin or agy last gave this session; any other title is the user's. */
+  autoTitle?: string
+  titleUpdating?: boolean
   contextSnapshot?: SessionContextSnapshot
   activeTurn?: ActiveTurn
   startLock?: Promise<void>
@@ -209,9 +212,23 @@ interface BridgeSession {
   deliveryWrite?: Promise<void>
   /** Foreground reservations held by live doStream turns (excluded from idle LRU). */
   foregroundCount?: number
+  /** When the idle sweep first saw this session's process unused. */
+  idleSince?: number
   /** agy's reply text while it compacts its conversation for a /compact. */
   compactOutput?: string[]
   lastContextUsed?: number
+}
+
+/** OpenCode's placeholder title. */
+const DEFAULT_TITLE = /^(New session|Child session) - \d{4}-\d{2}-\d{2}T[\d:.]+Z$/
+
+/**
+ * Whether a `session/resume` error means the stored session itself is unusable:
+ * unknown session, resume unsupported, or agy's "Failed to read session".
+ * Timeouts, sign-in and other errors say nothing about the conversation.
+ */
+function isSessionGone(err: unknown): boolean {
+  return /\(ACP code -(?:32002|32601)\)|failed to read session/i.test(String(err))
 }
 
 /** Keep a cancelled prompt as a barrier until agy has processed the cancellation. */
@@ -298,6 +315,14 @@ const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
  * session with an active turn or an in-flight start).
  */
 const MAX_IDLE_WARMED_SESSIONS = 2
+
+/**
+ * How long a session's process may sit unused after a turn or a warm. Each one
+ * holds hundreds of MB, so finished child sessions must not keep theirs. The
+ * stored agy session ID is kept and the next turn resumes it.
+ */
+const IDLE_PROCESS_TIMEOUT_MS = 5 * 60 * 1000
+const IDLE_SWEEP_INTERVAL_MS = 60 * 1000
 
 type QuotaBucket = "claude-gpt" | "gemini" | "other"
 
@@ -537,6 +562,7 @@ export class SessionBridgeManager {
    * unbounded idle `agy acp` children.
    */
   private warmedIdleSessions: string[] = []
+  private readonly idleSweepTimer: ReturnType<typeof setInterval>
   private readonly attachmentsDir: string
 
   constructor(
@@ -577,6 +603,8 @@ export class SessionBridgeManager {
       auth: this.auth,
       ...(this.account.home ? { accountHome: this.account.home } : {}),
     })
+    this.idleSweepTimer = setInterval(() => void this.stopIdleProcesses(), IDLE_SWEEP_INTERVAL_MS)
+    this.idleSweepTimer.unref?.()
   }
 
   private async sessionOwner(sessionID: string, claim: boolean): Promise<string | undefined> {
@@ -807,7 +835,6 @@ export class SessionBridgeManager {
       s.acpSessionId = undefined
       s.lastModelId = undefined
       s.settlingPrompt = undefined
-      void this.runStorageRemove(s.sessionID)
       proc.killImmediate()
     }
     return bucket
@@ -997,6 +1024,7 @@ export class SessionBridgeManager {
           !!v &&
           !v.activeTurn &&
           !v.startLock &&
+          !v.resetLock &&
           !(v.foregroundCount && v.foregroundCount > 0) &&
           v.proc &&
           !v.proc.isClosed
@@ -1006,25 +1034,49 @@ export class SessionBridgeManager {
       // Re-verify immediately before teardown so a turn that just started is
       // never interrupted by eviction.
       const victim = this.sessions.get(victimID)
-      if (!victim || victim.activeTurn || victim.startLock || (victim.foregroundCount && victim.foregroundCount > 0)) break
+      if (!victim || victim.activeTurn || victim.startLock || victim.resetLock || (victim.foregroundCount && victim.foregroundCount > 0)) break
       this.untrackWarmedIdle(victimID)
       try {
         // LRU eviction disposes ONLY the in-memory proc and clears s.proc —
         // it must NOT call resetSession / runStorageRemove, which would erase
         // the persisted acpSessionId needed for a later resume.
-        const proc = victim.proc
-        if (proc) {
-          this.intentionallyDisposed.add(proc)
-          this.activeProcs.delete(proc)
-          if (victim.proc === proc) victim.proc = undefined
-          if (!proc.isClosed) {
-            try {
-              await proc.dispose()
-            } catch {}
-          }
-        }
+        if (victim.proc) await this.stopProcess(victim, victim.proc)
       } catch {}
     }
+  }
+
+  /** Stops processes unused for IDLE_PROCESS_TIMEOUT_MS; their conversations stay resumable. */
+  private async stopIdleProcesses(now = Date.now()): Promise<void> {
+    if (this.disposed) return
+    const stops: Promise<void>[] = []
+    for (const s of this.sessions.values()) {
+      const proc = s.proc
+      if (
+        !proc || proc.isClosed || !s.acpSessionId || s.activeTurn || s.startLock || s.resetLock ||
+        s.foregroundCount || s.compactOutput || s.settlingPrompt || s.deliveryWrite
+      ) {
+        s.idleSince = undefined
+        continue
+      }
+      s.idleSince ??= now
+      if (now - s.idleSince < IDLE_PROCESS_TIMEOUT_MS) continue
+      s.idleSince = undefined
+      this.untrackWarmedIdle(s.sessionID)
+      stops.push(this.stopProcess(s, proc))
+    }
+    await Promise.all(stops)
+  }
+
+  /** Stops an idle process. A turn starting now waits for it to exit before resuming its conversation. */
+  private stopProcess(s: BridgeSession, proc: AcpProcess): Promise<void> {
+    this.intentionallyDisposed.add(proc)
+    s.proc = undefined
+    const stop = proc.dispose().catch(() => {}).finally(() => {
+      this.activeProcs.delete(proc)
+      if (s.resetLock === stop) s.resetLock = undefined
+    })
+    s.resetLock = stop
+    return stop
   }
 
   private untrackWarmedIdle(sessionID: string): void {
@@ -1142,6 +1194,7 @@ export class SessionBridgeManager {
     }
     const output: string[] = []
     s.compactOutput = output
+    s.idleSince = undefined
     try {
       return await this.runCompaction(s, output, modelID)
     } finally {
@@ -1196,7 +1249,7 @@ export class SessionBridgeManager {
         proc.notifyCancel(acpSessionId)
         return { ok: false, text: "Antigravity did not finish compacting in time; it was cancelled." }
       }
-      if (result?.stopReason === "refusal" || API_ERROR_ABORT_PATTERN.test(said)) {
+      if (result?.stopReason === "refusal" || output.some(isApiErrorReply)) {
         this.recordApiFailure(s, said || "quota exhausted (stop reason: refusal)", model)
         return { ok: false, text: `Antigravity did not compact: ${said || "the model quota is exhausted"}` }
       }
@@ -1313,6 +1366,7 @@ export class SessionBridgeManager {
 
   async disposeAll(): Promise<void> {
     this.disposed = true
+    clearInterval(this.idleSweepTimer)
     // Let an in-flight spare warm settle, then dispose it so zero orphan procs leak.
     const warmLock = this.warmSpareLock
     if (warmLock) {
@@ -1549,6 +1603,10 @@ export class SessionBridgeManager {
             res = await proc.resumeSession({ sessionId: storedId, cwd: s.cwd })
           } catch (err) {
             if (API_ERROR_ABORT_PATTERN.test(String(err))) throw err
+            if (!this.disposed && s.startGeneration === startGeneration && !isSessionGone(err)) {
+              const reason = (err instanceof Error ? err.message : String(err)).split("\n")[0]
+              throw new Error(`Could not resume the Antigravity conversation (${reason}). Send your message again to retry, or run /agy-reset to start over.`)
+            }
             res = undefined
           }
           if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
@@ -2061,18 +2119,31 @@ export class SessionBridgeManager {
     } catch {}
   }
 
+  /** Records the title OpenCode gets from the first message, which agy's own title may replace. */
+  noteAutoTitle(sessionID: string, title: string): void {
+    this.getOrCreateSession(sessionID).autoTitle = title
+  }
+
+  /** Applies agy's title unless the user named the session. */
+  private async applyTitle(s: BridgeSession, title: string): Promise<void> {
+    if (s.titleUpdating || s.autoTitle === title) return
+    s.titleUpdating = true
+    try {
+      const info = await Effect.runPromise(this.ctx.session.get({ sessionID: s.sessionID as any }))
+      const current = (info as any)?.title
+      if (current && current !== s.autoTitle && !DEFAULT_TITLE.test(current)) return
+      await Effect.runPromise(this.ctx.session.update({ sessionID: s.sessionID as any, title }))
+      s.autoTitle = title
+    } catch {
+    } finally {
+      s.titleUpdating = false
+    }
+  }
+
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
     const kind = update.sessionUpdate
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
-      const title = update.title.trim()
-      if (s.lastTitleSent !== title) {
-        s.lastTitleSent = title
-        Effect.runFork(
-          this.ctx.session.update({ sessionID: s.sessionID as any, title }).pipe(
-            Effect.catch(() => Effect.void),
-          ),
-        )
-      }
+      void this.applyTitle(s, update.title.trim())
       return
     }
 
@@ -2138,7 +2209,7 @@ export class SessionBridgeManager {
       const text = (update.content as any)?.text
       if (typeof text !== "string" || text.length === 0) return
 
-      if (API_ERROR_ABORT_PATTERN.test(text)) {
+      if (isApiErrorReply(text)) {
         turn.abortedOnApiError = true
         const bucket = this.recordApiFailure(s, text, s.lastModelId ?? "")
         if (bucket === "global") {
@@ -2552,6 +2623,7 @@ export class SessionBridgeManager {
         // while ensureAcpSession / setModel await. Released once s.activeTurn
         // is installed (which then protects the session) or on early exit.
         s.foregroundCount = (s.foregroundCount ?? 0) + 1
+        s.idleSince = undefined
         try {
           if (!(await bridge.ownsSession(sessionID, true))) {
             return { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") }
@@ -2596,6 +2668,7 @@ export class SessionBridgeManager {
               // Drop cached model/mode targets so the replacement proc below
               // is (re)configured instead of inheriting the wedged state.
               s.lastModelId = undefined
+              s.pendingResumeLost = true
               s.lastError =
                 "Previous Antigravity prompt did not settle in time; started a fresh session."
               // Await the removal so the replacement session below never

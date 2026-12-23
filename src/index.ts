@@ -202,7 +202,9 @@ export default Plugin.define({
             Effect.sync(() => {
               if (input.result) return
               const derived = summarizeTitleFromMessages(input.messages as any[])
-              if (derived) input.result = derived
+              if (!derived) return
+              input.result = derived
+              b.noteAutoTitle(input.sessionID, derived)
             }),
           { providerID: providerID as any },
         )

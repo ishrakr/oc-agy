@@ -72,6 +72,7 @@ OpenCode's plugin storage holds the account binding for each session. Per accoun
 | Model list cache | 6 hours |
 | Cooldown after a quota error | 60 seconds, per model group and account |
 | Idle pre-started sessions | at most 2 per account bridge |
+| Unused session process | stopped after about 5 minutes |
 | Text file attachment | 1 MiB each |
 | Attachments per message | 50 MiB |
 | Time allowed for Antigravity's `/compact` | 5 minutes |
