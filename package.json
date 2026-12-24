@@ -1,6 +1,6 @@
 {
   "name": "@ishrakr/oc-agy",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Run Google Antigravity as the agent in OpenCode through the official agy acp protocol, as an ACP client like T3 Code and Zed.",
   "author": "system1970",
   "license": "MIT",

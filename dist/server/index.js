@@ -11457,7 +11457,7 @@ ${tail}` : ""}`));
     const result = await this.request("initialize", {
       protocolVersion: 1,
       clientCapabilities: { elicitation: { form: {} } },
-      clientInfo: { name: "acp-bridge", version: "0.9.0" }
+      clientInfo: { name: "acp-bridge", version: "0.9.1" }
     }, 15000);
     if (result?.protocolVersion !== 1) {
       throw new Error(`Unsupported Antigravity ACP version: ${result?.protocolVersion ?? "missing"}. Expected version 1.`);

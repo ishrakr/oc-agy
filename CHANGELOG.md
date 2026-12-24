@@ -2,7 +2,7 @@
 
 Versions of the plugin (`package.json`). The OpenChamber quota extension has its own version, noted where it changed.
 
-## Unreleased
+## 0.9.1 (2026-12-24)
 
 - Fixed: every session that had run a turn kept its `agy` processes until OpenCode stopped, so finished child sessions could use up the machine's memory. A session's process now stops after about five minutes without a turn, and the next message resumes the same conversation.
 - Fixed: a timeout, sign-in problem or other passing error while resuming replaced the Antigravity conversation with an empty one. The conversation is now kept and the reply says how to retry. A new one starts only when `agy` can't read the old one.
