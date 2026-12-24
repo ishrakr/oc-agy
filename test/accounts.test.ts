@@ -388,7 +388,7 @@ describe("account bridges", () => {
     }
   })
 
-  test("a session stays on its account: another account's replies lock it like another model's", async () => {
+  test("another account's replies require review like another model's", async () => {
     const main = [{ role: "user", content: [{ type: "text", text: "hi" }] }]
     const fromWork = {
       role: "assistant",
@@ -424,10 +424,64 @@ describe("account bridges", () => {
         headers: { "x-opencode-session-id": "ses-c", "x-opencode-request-kind": "primary" },
       } as any)
       const text = (await readAll(stream)).filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
-      expect(text).toBe(FOREIGN_HISTORY_MESSAGE)
+      expect(text).toContain("Review before sending to **oc-agy-spare**")
+      expect(text).toContain("reply from Work")
     } finally {
       await bridge.disposeAll()
     }
+  })
+
+  test("a reviewed switch keeps separate ACP sessions, edits replace the draft, and mixed rewinds never replay", async () => {
+    const store = new Map<string, unknown>()
+    const ctx = makeCtx(store)
+    const sent: [string, string][] = []
+    const make = (id: string) => new SessionBridgeManager(ctx, "/tmp/acp-test-dir", {
+      account: id === "main" ? undefined : { id, name: id, home: `/acct/${id}` },
+      createProc: () => ({ isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: `private-${id}` }), setModel: async () => {}, setMode: async () => {},
+        closeSession: async () => {}, dispose: async () => {}, notifyCancel: () => {},
+        prompt: async (sid: string, blocks: any[]) => {
+          sent.push([sid, blocks.map(b => b.text).join("")]); return { stopReason: "end_turn" }
+        },
+      } as any),
+    })
+    const main = make("main"), work = make("work")
+    const history: any[] = []
+    const ask = async (b: SessionBridgeManager, text: string) => {
+      history.push({ role: "user", content: [{ type: "text", text }] })
+      const { stream } = await b.createLanguageModel("gemini-4-neon").doStream({ prompt: history,
+        headers: { "x-opencode-session-id": "ses-review", "x-opencode-request-kind": "primary" } } as any)
+      const parts = await readAll(stream)
+      const reply = parts.filter(p => p.type === "text-delta").map(p => p.delta).join("") || "ok"
+      history.push({ role: "assistant", content: [{ type: "text", text: reply, providerOptions: parts.at(-1).providerMetadata }] })
+      return reply
+    }
+    const command = (text: string) => text.match(/handoff [a-f0-9]{12}/)![0]
+    try {
+      await ask(main, "original private task")
+      history.push({ role: "assistant", content: [{ type: "reasoning", text: "hidden" }, { type: "text", text: "GPT progress" }] })
+      const draft = await ask(work, "finish the job")
+      expect(draft).toContain("GPT progress")
+      expect(draft).not.toContain("hidden")
+      expect(sent).toHaveLength(1)
+      expect(await ask(work, "cancel")).toContain("cancelled")
+      expect(await ask(work, command(draft))).toBe(FOREIGN_HISTORY_MESSAGE)
+      const again = await ask(work, "finish the job")
+      await ask(work, command(again) + ": only this edit")
+      expect(sent.at(-1)).toEqual(["private-work", "only this edit"])
+      await ask(work, "continue")
+      expect(sent.at(-1)).toEqual(["private-work", "continue"])
+      const back = await ask(main, "check results")
+      await ask(main, command(back))
+      expect(sent.at(-1)?.[0]).toBe("private-main")
+      expect(sent.at(-1)?.[1]).toContain("Next request: check results")
+      expect(sent).toHaveLength(4)
+      expect(store.get("antigravity-acp:account:work:session:ses-review")).toBe("private-work")
+      expect(store.get("antigravity-acp:session:ses-review")).toBe("private-main")
+      history.splice(2)
+      await ask(main, "after undo")
+      expect(sent.at(-1)).toEqual(["private-main", "after undo"])
+    } finally { await Promise.all([main.disposeAll(), work.disposeAll()]) }
   })
 
   test("a signed-out account says how to sign in", async () => {

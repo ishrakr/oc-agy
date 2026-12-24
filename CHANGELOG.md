@@ -2,6 +2,10 @@
 
 Versions of the plugin (`package.json`). The OpenChamber quota extension has its own version, noted where it changed.
 
+## Unreleased
+
+- Switch into Antigravity from another provider or account in the same visible chat. Review, replace or cancel the proposed handoff. Each account retains its own conversation, and mixed chats skip history replay on rewind.
+
 ## 0.9.1 (2026-12-24)
 
 - Fixed: every session that had run a turn kept its `agy` processes until OpenCode stopped, so finished child sessions could use up the machine's memory. A session's process now stops after about five minutes without a turn, and the next message resumes the same conversation.

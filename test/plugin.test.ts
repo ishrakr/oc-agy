@@ -37,7 +37,6 @@ import {
   unifiedDiff,
 } from "../src/tool-display.js"
 import {
-  FOREIGN_HISTORY_MESSAGE,
   RESUME_LOST_NOTICE,
   SessionBridgeManager,
   quotaBucketForModel,
@@ -933,7 +932,7 @@ describe("History sanitizer & single-provider sessions", () => {
     await bridge.disposeAll()
   })
 
-  test("a session with another model's replies is locked: nothing reaches agy", async () => {
+  test("a session with another model's replies previews locally before anything reaches agy", async () => {
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir")
     const state = bridge.getState("locked-sess")
     expect(state.authMethod).toBe("Google account")
@@ -970,7 +969,8 @@ describe("History sanitizer & single-provider sessions", () => {
     const finish = parts.find((p) => p.type === "finish")
     expect(finish?.finishReason?.raw).toBe("foreign_history")
     const text = parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
-    expect(text).toBe(FOREIGN_HISTORY_MESSAGE)
+    expect(text).toContain("Review before sending to **oc-agy**")
+    expect(text).toContain("Next request: continue in ACP")
     expect(ensureCalls).toBe(0)
     expect(promptCalls).toBe(0)
     await bridge.disposeAll()

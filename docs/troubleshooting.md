@@ -32,9 +32,9 @@ oc-agy login "X"
 
 Then send your message again. If the account's models are missing from the picker, restart OpenCode so it reads them.
 
-## "This session already has replies from another model or another Antigravity account"
+## "No handoff was sent"
 
-Antigravity only continues its own conversations, and each session stays on one account. Start a new session for this model. See [One account per session](./accounts.md#one-account-per-session).
+Send a fresh text request under 4,000 characters without files. Use the new confirmation code in the same chat with the same account. See [reviewed handoffs](./usage.md#sessions-with-other-models).
 
 ## "Antigravity did not accept the model ..."
 

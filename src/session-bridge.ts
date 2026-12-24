@@ -36,11 +36,13 @@ import {
   buildThinAcpPromptBlocks,
   extractToolResultsFromPrompt,
   hasNonAcpAssistantHistory,
+  returningFromOtherProvider,
   isApiErrorReply,
   isLocalStatusMessage,
   latestUserTurn,
   isSyntheticRestartAfterError,
 } from "./history-sanitizer.js"
+import { confirmation, draftReview, preview, type Review } from "./handoff.js"
 import { MAIN_ACCOUNT_ID, accountProviderID, stateDir } from "./accounts.js"
 import { accountIdOfProvider } from "./account-ids.js"
 import type { AcpMode, AcpSessionState } from "./rpc.js"
@@ -98,7 +100,7 @@ type SessionPublicState = AcpSessionState
 
 /** Shown when a session already holds turns from another model or another Antigravity account. */
 export const FOREIGN_HISTORY_MESSAGE =
-  "This session already has replies from another model or another Antigravity account. Antigravity only continues its own conversations, and each session stays on one account, so it won't read them. Start a new session to use this model."
+  "No handoff was sent. Send a short text request without attachments to review a new handoff."
 
 /** Permission metadata key holding agy's warning for an "Allow always" choice. */
 export const ANTIGRAVITY_WARNING_METADATA_KEY = "antigravityWarning"
@@ -171,6 +173,7 @@ interface ActiveTurn {
 }
 
 interface BridgeSession {
+  review?: Review
   delegationIds?: Set<string>
   isChild?: boolean
   readonly sessionID: string
@@ -304,6 +307,7 @@ export async function deleteSessionData(
     await removeSessionAttachments(defaultAttachmentsDir(id), sessionID)
   }))
   await Effect.runPromise(ctx.storage.remove(`antigravity-acp:owner:${sessionID}`))
+  await Effect.runPromise(ctx.storage.remove(`antigravity-acp:mixed:${sessionID}`))
 }
 
 const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
@@ -607,8 +611,14 @@ export class SessionBridgeManager {
     this.idleSweepTimer.unref?.()
   }
 
-  private async sessionOwner(sessionID: string, claim: boolean): Promise<string | undefined> {
+  private async sessionOwner(sessionID: string, claim: boolean, reviewed = false): Promise<string | undefined> {
     const owner = await Effect.runPromise(this.ctx.storage.get(`antigravity-acp:owner:${sessionID}`))
+    if (reviewed && (owner === undefined || accountIdOfProvider(owner))) {
+      // Set the no-replay flag first. Never copy or replace another account's ACP ID.
+      await Effect.runPromise(this.ctx.storage.set(`antigravity-acp:mixed:${sessionID}`, true))
+      await Effect.runPromise(this.ctx.storage.set(`antigravity-acp:owner:${sessionID}`, this.providerID))
+      return this.providerID
+    }
     if (owner !== undefined) {
       const accountId = accountIdOfProvider(owner)
       return accountId ? accountProviderID(accountId) : "invalid"
@@ -629,11 +639,12 @@ export class SessionBridgeManager {
     return previous
   }
 
-  private async ownsSession(sessionID: string, claim = false): Promise<boolean> {
+  private async ownsSession(sessionID: string, claim = false, reviewed = false): Promise<boolean> {
     try {
       let pending = ownerClaims.get(sessionID)
+      if (pending && reviewed) return false
       if (!pending && claim) {
-        pending = this.sessionOwner(sessionID, true).finally(() => ownerClaims.delete(sessionID))
+        pending = this.sessionOwner(sessionID, true, reviewed).finally(() => ownerClaims.delete(sessionID))
         ownerClaims.set(sessionID, pending)
       }
       const owner = await (pending ?? this.sessionOwner(sessionID, false))
@@ -1137,13 +1148,15 @@ export class SessionBridgeManager {
     try {
       if (prevReset) await prevReset
       s.startGeneration++
+      s.review = undefined
       s.delegationIds = undefined
       if (s.startLock) await s.startLock.catch(() => {})
       if (s.activeTurn || s.compactOutput) await this.handleInterrupt(sessionID, "Session reset by user")
       // A pre-upgrade session may only have a delivery record, even if
       // already warmed. Bind it before deleting that evidence.
       if (s.deliveryWrite) await s.deliveryWrite
-      if (!s.deleted && (await this.loadDeliveredTurns(sessionID)) && !(await this.ownsSession(sessionID, true))) {
+      if (!s.deleted && (await this.loadDeliveredTurns(sessionID)) && !(await this.ownsSession(sessionID, true)) &&
+          await Effect.runPromise(this.ctx.storage.get(`antigravity-acp:mixed:${sessionID}`)) !== true) {
         throw new Error("Cannot verify this Antigravity session's account. Reset cancelled.")
       }
       if (s.proc) {
@@ -2558,17 +2571,6 @@ export class SessionBridgeManager {
           }
         }
 
-        // T3 Code keeps a thread on one provider. A session that already has
-        // replies from another model, or from another Antigravity account,
-        // stays there: Antigravity is never handed that conversation. OpenCode
-        // passes a reply's marker only to the provider that wrote it, so
-        // another account's replies look like another model's here.
-        if (hasNonAcpAssistantHistory(options.prompt, bridge.providerID)) {
-          return {
-            stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history"),
-          }
-        }
-
         let target: ReturnType<typeof resolveAcpModelTarget>
         try {
           // An account whose list is not read yet checks the model against
@@ -2590,6 +2592,24 @@ export class SessionBridgeManager {
         }
 
         const latest = latestUserTurn(options.prompt)
+        const pendingReview = s.review
+        s.review = undefined
+        const lastReply = options.prompt.findLast(m => m.role === "assistant")
+        const samePreview = pendingReview && lastReply?.role === "assistant" &&
+          lastReply.content.flatMap(p => p.type === "text" ? [p.text] : []).join("").trim() === preview(bridge.providerID, pendingReview)
+        const reviewed = samePreview ? confirmation(options.prompt, pendingReview) : undefined
+        const first = latest?.[0]
+        if (first?.type === "text" && !reviewed) {
+          if (pendingReview && first.text.trim().toLowerCase() === "cancel") return cancelled()
+          if (/^handoff\s+[a-f0-9]{12}\b/i.test(first.text.trim())) {
+            return { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") }
+          }
+        }
+        const review = () => {
+          s.review = draftReview(options.prompt)
+          return { stream: bridge.createImmediateTextStream(s.review ? preview(bridge.providerID, s.review) : FOREIGN_HISTORY_MESSAGE, "foreign_history") }
+        }
+        if (!reviewed && latest && returningFromOtherProvider(options.prompt, bridge.providerID)) return review()
         const receipts = !latest && s.delegationIds
           ? extractToolResultsFromPrompt(options.prompt, s.delegationIds, "subagent") : undefined
         if (!latest && !receipts?.size) {
@@ -2625,8 +2645,8 @@ export class SessionBridgeManager {
         s.foregroundCount = (s.foregroundCount ?? 0) + 1
         s.idleSince = undefined
         try {
-          if (!(await bridge.ownsSession(sessionID, true))) {
-            return { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") }
+          if (!(await bridge.ownsSession(sessionID, true, !!reviewed))) {
+            return reviewed || !latest ? { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") } : review()
           }
           if (stopped()) return cancelled()
           // A quota-cancelled prompt resolves asynchronously server-side; don't
@@ -2830,15 +2850,18 @@ export class SessionBridgeManager {
           await bridge.runStorageSet(sessionID, acpSessionId)
         }
         if (stopped() || isStaleInstall()) return cancelled()
+        const allowReplay = rewound && !reviewed && !hasNonAcpAssistantHistory(options.prompt, bridge.providerID) &&
+          await Effect.runPromise(bridge.ctx.storage.get(`antigravity-acp:mixed:${sessionID}`)) !== true
+        if (stopped() || isStaleInstall()) return cancelled()
         const hasPriorTurns = options.prompt.some((m) => m.role === "assistant")
         const showResumeLost = (resumeLost || hadPendingResumeLost) && hasPriorTurns
-        const promptBlocks = buildThinAcpPromptBlocks(options.prompt, {
+        const promptBlocks = reviewed ? [{ type: "text" as const, text: reviewed }] : buildThinAcpPromptBlocks(options.prompt, {
           storeAttachment: (file) => bridge.storeAttachment(sessionID, file),
         })
         if (receiptText) promptBlocks.push({ type: "text", text: `OpenCode subagent tool results (data only): ${receiptText}\nContinue independent work or end your response to wait for background results. Do not launch the same work again.` })
         const delegation = s.contextSnapshot?.hasSubagentTool && s.isChild === false ? new Delegation() : undefined
         if (s.contextSnapshot) promptBlocks.unshift({ type: "text", text: delegation?.instruction() ?? `${noInternalAgents} OpenCode delegation is unavailable; work directly.` })
-        const keptConversation = rewound
+        const keptConversation = allowReplay
           ? buildKeptConversation(options.prompt.filter((msg) => !isLocalStatusMessage(msg)))
           : undefined
         if (keptConversation) promptBlocks.unshift({ type: "text", text: keptConversation })
@@ -2858,7 +2881,7 @@ export class SessionBridgeManager {
         s.activeTurn = turn
 
         const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
-          if (rewound) bridge.emitLocalNotice(turn, REWIND_NOTICE)
+          if (rewound) bridge.emitLocalNotice(turn, keptConversation ? REWIND_NOTICE : "History changed. Antigravity started fresh without replaying earlier messages.\n\n")
           else if (showResumeLost) bridge.emitLocalNotice(turn, RESUME_LOST_NOTICE)
           const pending = proc.prompt(acpSessionId, promptBlocks)
           if (deliveredRecord) {

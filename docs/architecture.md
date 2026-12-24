@@ -37,7 +37,7 @@ test/                    Bun tests: plugin, accounts, parity with T3 Code's beha
 3. The **`model.request` hook** passes the OpenCode session ID, request kind and selected variant as headers to the language model.
 4. **`SessionBridgeManager.doStream`** requires a primary request and session ID, handles pending question answers, checks the latest user turn, provider markers and the persisted account binding, and resolves the model and effort against the account's catalog.
 5. It reuses or starts an **`AcpProcess`** (`acp-client.ts`), then `session/new` or `session/resume`, sets the mode, model and thought level, and sends the latest user message or matched delegation receipts with a [delegation instruction](./how-it-works.md#delegation). Only a validated final delegation response emits native `subagent` calls.
-6. If **`rewind-guard.ts`** finds the history no longer matches what `agy` received, a fresh `agy` session gets the kept conversation once.
+6. If **`rewind-guard.ts`** finds the history no longer matches what `agy` received, a fresh `agy` session gets the kept conversation once, except in mixed chats. **`handoff.ts`** builds a local preview and verifies the one-time confirmation before changing accounts.
 7. `session/update` notifications stream back as text, reasoning and tool parts (`tool-display.ts`); permission requests go through OpenCode's permission service or, for questions, `question-bridge.ts`.
 8. Quota and permission errors trip the circuit breaker (per account, per model group) and end the turn.
 
@@ -49,7 +49,7 @@ OpenCode's `compaction` hook doesn't say why it runs, but OpenCode publishes `se
 
 | Kept in | What |
 | :--- | :--- |
-| OpenCode plugin storage, shared by all accounts | Session owner (`antigravity-acp:owner:<session>`). Reset keeps it; session deletion removes it. Older sessions use delivered-turn records to establish ownership. |
+| OpenCode plugin storage, shared by all accounts | Active account (`antigravity-acp:owner:<session>`) and replay prohibition after handoff (`antigravity-acp:mixed:<session>`). Reset keeps both; deletion removes both. Older sessions use delivered-turn records to establish ownership. |
 | OpenCode plugin storage, per account scope | Antigravity session ID per OpenCode session, delivered turns, cooldowns, model catalog (`model-catalog:v2`) |
 | `accounts.json` | Extra accounts, retired provider IDs and the main on/off switch |
 | Account folders | `agy`'s own data, including its login (never read by the plugin) |

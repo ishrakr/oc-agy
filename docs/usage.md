@@ -112,7 +112,13 @@ Compacting a session in OpenCode is not a rewind: Antigravity's session continue
 
 ## Sessions with other models
 
-Antigravity refuses a session with another provider's replies. The first interactive Antigravity request also binds the session to that account, even across compaction, `/agy-reset` and restarts. Start a new session to use a different account. If you select a non-Antigravity provider, OpenCode can send it the session history, including Antigravity tool calls and results converted to text.
+Use the model picker in the same chat. Models on one Antigravity account share its conversation. Each different account starts or resumes its own private `agy` conversation. Switching back to Antigravity from GPT or Claude also works.
+
+1. Select the destination Antigravity account and send a short text request, such as `Run the refund test next`. Attach files on a later turn.
+2. Review the local draft. It quotes recent text from the chat and your request. Check for secrets and unwanted instructions. It does not call a model to summarize the chat.
+3. Reply with the displayed `handoff` code to send the draft. To replace the **whole** draft, append a colon and your text, for example `handoff 123456abcdef: Checkout changed in cart.ts. Run the refund test.` Reply `cancel` to discard. Codes expire after ten minutes, on another turn on that account, or on reload.
+
+No transcript, old attachments, tool results or reasoning are automatically forwarded to the destination Antigravity account. Each account still has access to project files. In chats with reviewed handoffs, rewinding starts a fresh conversation without replaying earlier messages. The review applies **when entering Antigravity**. If you select a non-Antigravity provider, OpenCode can send it the visible chat history, including drafts and Antigravity tool calls and results converted to text.
 
 ## Resuming
 

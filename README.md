@@ -12,6 +12,7 @@ Use **Google Antigravity** as the agent inside **OpenCode** (Desktop, CLI and Op
 - **Native-looking tool calls.** Edits show as diffs, commands as output and exit code, reads with their folder, in both OpenCode and OpenChamber.
 - **Questions and approvals** go through OpenCode's question and permission prompts, with four approval modes (Auto, Accept edits, Ask, Plan).
 - **Several Google accounts side by side.** Each account is its own provider, such as **Antigravity (Work)**, with its own login and model list. You pick the account; nothing rotates.
+- **[Reviewed handoffs](./docs/usage.md#sessions-with-other-models).** Stay in one chat when switching into Antigravity. Review, replace or cancel the proposed note before sending it to the selected account.
 - **Every sign-in method `agy` supports:** Google account, Gemini Enterprise, Gemini API key, Agent Platform (Vertex AI).
 - **Models and reasoning efforts** read from `agy` itself, per account.
 - **Attachments:** images, text files and PDFs.

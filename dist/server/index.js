@@ -12538,6 +12538,10 @@ function isSanitizerPlaceholder(msg) {
   const parts = msg.content;
   return parts.length > 0 && parts.every((p) => p?.type === "text" && typeof p.text === "string" && SANITIZER_PLACEHOLDER.test(p.text));
 }
+function returningFromOtherProvider(prompt, providerID) {
+  const last = prompt.findLast((m) => m.role === "assistant" && m.content.length > 0 && !isLocalStatusMessage(m) && !isSanitizerPlaceholder(m));
+  return !!last && !hasAcpMarker(last, providerID);
+}
 function hasNonAcpAssistantHistory(prompt, providerID) {
   for (const msg of prompt) {
     if (msg.role !== "assistant" || !Array.isArray(msg.content))
@@ -12685,7 +12689,7 @@ var AcpRpc = define2({
 });
 
 // src/session-bridge.ts
-import { randomBytes as randomBytes2 } from "node:crypto";
+import { randomBytes as randomBytes3 } from "node:crypto";
 
 // src/delegation.ts
 import fs3 from "node:fs";
@@ -12790,6 +12794,63 @@ class Delegation {
 import fs4 from "node:fs";
 import path4 from "node:path";
 import { pathToFileURL } from "node:url";
+
+// src/handoff.ts
+import { randomBytes as randomBytes2 } from "node:crypto";
+function draftReview(prompt) {
+  const parts = latestUserTurn(prompt);
+  if (!parts || parts.some((p) => p.type !== "text"))
+    return;
+  const request = parts.map((p) => p.type === "text" ? p.text : "").join(`
+`).trim();
+  if (!request || request.length > 4000 || /^handoff\b/i.test(request))
+    return;
+  const previous = prompt.slice(0, prompt.findLastIndex((m) => m.role === "user"));
+  const excerpt = (role) => {
+    for (let i = previous.length - 1;i >= 0; i--) {
+      const m = previous[i];
+      if (m.role !== role || isLocalStatusMessage(m))
+        continue;
+      const text = m.content.flatMap((p) => p.type === "text" && !isCompactionText(p.text) ? [p.text] : []).join(" ").trim();
+      if (!text || /^(?:handoff\b|cancel$|Review before sending to |The server restarted|\[Prior assistant step\])/i.test(text))
+        continue;
+      return text.length > 450 ? text.slice(0, 449) + "…" : text;
+    }
+  };
+  const goal = excerpt("user"), progress = excerpt("assistant");
+  const text = [goal && `Prior request: ${goal}`, progress && `Prior reply (context only): ${progress}`, `Next request: ${request}`].filter(Boolean).join(`
+
+`);
+  return { code: randomBytes2(6).toString("hex"), text: text.replace(/[\p{Cc}\p{Cf}]/gu, (c) => c === `
+` ? c : " "), expires: Date.now() + 600000 };
+}
+function preview(provider, review) {
+  const command = `handoff ${review.code}`;
+  const fence = "`".repeat(Math.max(3, ...Array.from(review.text.matchAll(/`+/g), (m) => m[0].length + 1)));
+  return `Review before sending to **${provider}**. Nothing has been sent. Check these excerpts for private details or unwanted instructions.
+
+${fence}text
+${review.text}
+${fence}
+
+Reply **${command}** to send this text, or **${command}: your replacement text** to send only your edit. Reply **cancel** to discard. Expires in 10 minutes.`;
+}
+function confirmation(prompt, review) {
+  const last = prompt.findLast((m) => m.role !== "system");
+  if (Date.now() >= review.expires || last?.role !== "user" || last.content.length !== 1)
+    return;
+  const part = last.content[0];
+  if (part?.type !== "text")
+    return;
+  const command = part.text.trim(), prefix = `handoff ${review.code}`;
+  if (command === prefix)
+    return review.text;
+  if (command.startsWith(prefix + ":")) {
+    const replacement = command.slice(prefix.length + 1).trim();
+    if (replacement && replacement.length <= 5000)
+      return replacement;
+  }
+}
 
 // src/question-bridge.ts
 var QUESTION_KEY = /^q(\d+)(_other)?$/;
@@ -13035,7 +13096,7 @@ class StaleAcpStartError extends Error {
     this.name = "StaleAcpStartError";
   }
 }
-var FOREIGN_HISTORY_MESSAGE = "This session already has replies from another model or another Antigravity account. Antigravity only continues its own conversations, and each session stays on one account, so it won't read them. Start a new session to use this model.";
+var FOREIGN_HISTORY_MESSAGE = "No handoff was sent. Send a short text request without attachments to review a new handoff.";
 var ANTIGRAVITY_WARNING_METADATA_KEY = "antigravityWarning";
 var SECURITY_WARNING_META_KEY = "agy.security.warning";
 var WARNING_TEXT_LIMIT = 512;
@@ -13113,6 +13174,7 @@ async function deleteSessionData(ctx, sessionID, accountIds, bridges) {
     await removeSessionAttachments(defaultAttachmentsDir(id), sessionID);
   }));
   await runPromise2(ctx.storage.remove(`antigravity-acp:owner:${sessionID}`));
+  await runPromise2(ctx.storage.remove(`antigravity-acp:mixed:${sessionID}`));
 }
 var MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000;
 var MAX_IDLE_WARMED_SESSIONS = 2;
@@ -13275,8 +13337,13 @@ class SessionBridgeManager {
     this.idleSweepTimer = setInterval(() => void this.stopIdleProcesses(), IDLE_SWEEP_INTERVAL_MS);
     this.idleSweepTimer.unref?.();
   }
-  async sessionOwner(sessionID, claim) {
+  async sessionOwner(sessionID, claim, reviewed = false) {
     const owner = await runPromise2(this.ctx.storage.get(`antigravity-acp:owner:${sessionID}`));
+    if (reviewed && (owner === undefined || accountIdOfProvider(owner))) {
+      await runPromise2(this.ctx.storage.set(`antigravity-acp:mixed:${sessionID}`, true));
+      await runPromise2(this.ctx.storage.set(`antigravity-acp:owner:${sessionID}`, this.providerID));
+      return this.providerID;
+    }
     if (owner !== undefined) {
       const accountId = accountIdOfProvider(owner);
       return accountId ? accountProviderID(accountId) : "invalid";
@@ -13296,11 +13363,13 @@ class SessionBridgeManager {
     }
     return previous;
   }
-  async ownsSession(sessionID, claim = false) {
+  async ownsSession(sessionID, claim = false, reviewed = false) {
     try {
       let pending = ownerClaims.get(sessionID);
+      if (pending && reviewed)
+        return false;
       if (!pending && claim) {
-        pending = this.sessionOwner(sessionID, true).finally(() => ownerClaims.delete(sessionID));
+        pending = this.sessionOwner(sessionID, true, reviewed).finally(() => ownerClaims.delete(sessionID));
         ownerClaims.set(sessionID, pending);
       }
       const owner = await (pending ?? this.sessionOwner(sessionID, false));
@@ -13321,7 +13390,7 @@ class SessionBridgeManager {
     if (!fs4.lstatSync(dir).isDirectory())
       throw new Error("Invalid attachment folder");
     const safeName = input.filename.replace(/[^A-Za-z0-9._ -]/g, "_").slice(0, 180).replace(/^\.+|[. ]+$/g, "") || "attachment.pdf";
-    const file = path4.join(dir, `${randomBytes2(6).toString("hex")}-${safeName}`);
+    const file = path4.join(dir, `${randomBytes3(6).toString("hex")}-${safeName}`);
     fs4.writeFileSync(file, input.bytes, { mode: 384, flag: "wx" });
     return pathToFileURL(file).href;
   }
@@ -13729,6 +13798,7 @@ class SessionBridgeManager {
       if (prevReset)
         await prevReset;
       s.startGeneration++;
+      s.review = undefined;
       s.delegationIds = undefined;
       if (s.startLock)
         await s.startLock.catch(() => {});
@@ -13736,7 +13806,7 @@ class SessionBridgeManager {
         await this.handleInterrupt(sessionID, "Session reset by user");
       if (s.deliveryWrite)
         await s.deliveryWrite;
-      if (!s.deleted && await this.loadDeliveredTurns(sessionID) && !await this.ownsSession(sessionID, true)) {
+      if (!s.deleted && await this.loadDeliveredTurns(sessionID) && !await this.ownsSession(sessionID, true) && await runPromise2(this.ctx.storage.get(`antigravity-acp:mixed:${sessionID}`)) !== true) {
         throw new Error("Cannot verify this Antigravity session's account. Reset cancelled.");
       }
       if (s.proc) {
@@ -14795,7 +14865,7 @@ ${JSON.stringify(rawInput)}`);
       this.closeOpenBlocks(turn);
       s.delegationIds = new Set;
       for (const request of requests) {
-        const id = `oc_subagent_${randomBytes2(16).toString("hex")}`;
+        const id = `oc_subagent_${randomBytes3(16).toString("hex")}`;
         s.delegationIds.add(id);
         this.emitHostCall(turn, id, "subagent", request);
       }
@@ -14953,11 +15023,6 @@ ${JSON.stringify(rawInput)}`);
             return { stream };
           }
         }
-        if (hasNonAcpAssistantHistory(options.prompt, bridge.providerID)) {
-          return {
-            stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history")
-          };
-        }
         let target;
         try {
           const models = bridge.getModels();
@@ -14973,6 +15038,25 @@ ${JSON.stringify(rawInput)}`);
           };
         }
         const latest = latestUserTurn(options.prompt);
+        const pendingReview = s.review;
+        s.review = undefined;
+        const lastReply = options.prompt.findLast((m) => m.role === "assistant");
+        const samePreview = pendingReview && lastReply?.role === "assistant" && lastReply.content.flatMap((p) => p.type === "text" ? [p.text] : []).join("").trim() === preview(bridge.providerID, pendingReview);
+        const reviewed = samePreview ? confirmation(options.prompt, pendingReview) : undefined;
+        const first = latest?.[0];
+        if (first?.type === "text" && !reviewed) {
+          if (pendingReview && first.text.trim().toLowerCase() === "cancel")
+            return cancelled();
+          if (/^handoff\s+[a-f0-9]{12}\b/i.test(first.text.trim())) {
+            return { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") };
+          }
+        }
+        const review = () => {
+          s.review = draftReview(options.prompt);
+          return { stream: bridge.createImmediateTextStream(s.review ? preview(bridge.providerID, s.review) : FOREIGN_HISTORY_MESSAGE, "foreign_history") };
+        };
+        if (!reviewed && latest && returningFromOtherProvider(options.prompt, bridge.providerID))
+          return review();
         const receipts = !latest && s.delegationIds ? extractToolResultsFromPrompt(options.prompt, s.delegationIds, "subagent") : undefined;
         if (!latest && !receipts?.size) {
           return { stream: bridge.createImmediateTextStream("Send a new message to continue.", "no_user_turn") };
@@ -14999,8 +15083,8 @@ ${JSON.stringify(rawInput)}`);
         s.foregroundCount = (s.foregroundCount ?? 0) + 1;
         s.idleSince = undefined;
         try {
-          if (!await bridge.ownsSession(sessionID, true)) {
-            return { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") };
+          if (!await bridge.ownsSession(sessionID, true, !!reviewed)) {
+            return reviewed || !latest ? { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") } : review();
           }
           if (stopped())
             return cancelled();
@@ -15154,9 +15238,12 @@ ${JSON.stringify(rawInput)}`);
           }
           if (stopped() || isStaleInstall())
             return cancelled();
+          const allowReplay = rewound && !reviewed && !hasNonAcpAssistantHistory(options.prompt, bridge.providerID) && await runPromise2(bridge.ctx.storage.get(`antigravity-acp:mixed:${sessionID}`)) !== true;
+          if (stopped() || isStaleInstall())
+            return cancelled();
           const hasPriorTurns = options.prompt.some((m) => m.role === "assistant");
           const showResumeLost = (resumeLost || hadPendingResumeLost) && hasPriorTurns;
-          const promptBlocks = buildThinAcpPromptBlocks(options.prompt, {
+          const promptBlocks = reviewed ? [{ type: "text", text: reviewed }] : buildThinAcpPromptBlocks(options.prompt, {
             storeAttachment: (file) => bridge.storeAttachment(sessionID, file)
           });
           if (receiptText)
@@ -15165,7 +15252,7 @@ Continue independent work or end your response to wait for background results. D
           const delegation = s.contextSnapshot?.hasSubagentTool && s.isChild === false ? new Delegation : undefined;
           if (s.contextSnapshot)
             promptBlocks.unshift({ type: "text", text: delegation?.instruction() ?? `${noInternalAgents} OpenCode delegation is unavailable; work directly.` });
-          const keptConversation = rewound ? buildKeptConversation(options.prompt.filter((msg) => !isLocalStatusMessage(msg))) : undefined;
+          const keptConversation = allowReplay ? buildKeptConversation(options.prompt.filter((msg) => !isLocalStatusMessage(msg))) : undefined;
           if (keptConversation)
             promptBlocks.unshift({ type: "text", text: keptConversation });
           const deliveredRecord = recordDelivery(turnHistory, acpSessionId);
@@ -15183,7 +15270,9 @@ Continue independent work or end your response to wait for background results. D
           s.activeTurn = turn;
           const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
             if (rewound)
-              bridge.emitLocalNotice(turn, REWIND_NOTICE);
+              bridge.emitLocalNotice(turn, keptConversation ? REWIND_NOTICE : `History changed. Antigravity started fresh without replaying earlier messages.
+
+`);
             else if (showResumeLost)
               bridge.emitLocalNotice(turn, RESUME_LOST_NOTICE);
             const pending = proc.prompt(acpSessionId, promptBlocks);

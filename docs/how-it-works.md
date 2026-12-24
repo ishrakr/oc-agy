@@ -17,7 +17,7 @@ It never reads Antigravity's stored credentials, never calls Google's HTTP endpo
 - **`agy` uses its own setup:** its tools, rules (`AGENTS.md`, `GEMINI.md`), skills, MCP servers and settings, as in the terminal.
 - **Conversation history.** Each normal turn sends your latest message and its attachments with a short delegation instruction. Antigravity keeps the conversation. When `agy` advertises `session/resume`, the plugin can reconnect to it without replaying earlier turns.
 - **Rewinds start over.** After a revert, undo or edit in OpenCode, the next turn starts a new Antigravity session and gives it the conversation you kept, once.
-- **One Antigravity provider per session.** The first interactive request binds the session to that account. The plugin refuses other providers' conversations. Other OpenCode providers decide independently what history they accept.
+- **One private conversation per account.** A manual switch into Antigravity prompts for a [reviewed handoff](./usage.md#sessions-with-other-models). Mixed chats skip replay on rewind. Other OpenCode providers decide independently what history they accept.
 - **OpenCode doesn't add work.** OpenCode's compaction, title and other background requests are not sent to `agy`. When you ask for a compaction (`/compact`), the plugin runs `agy`'s own `/compact` instead of OpenCode's summary request; an automatic compaction leaves `agy` alone. The only work the plugin starts on its own is reading each signed-in account's model list (at startup when the saved list is older than six hours, and on `/agy-reload`), through `agy`'s own `session/new`.
 
 ## Delegation
@@ -40,10 +40,10 @@ The plugin adds a private `--add-dir` workspace containing a `PreToolUse` deny h
 
 1. **No token extraction or spoofing.** The plugin never reads `agy`'s credential storage or changes its headers or binary.
 2. **Limited host integration.** No OpenCode system prompt, no tools except the two host bridges, no MCP servers, no `appendSystemPrompt`.
-3. **No replay.** Only the latest message is sent. A session with another model's or account's replies is refused, not handed over.
+3. **No mixed history replay.** A handoff sends only the approved note or its replacement.
 4. **Fail fast.** A quota error stops the turn and pauses that model group for 60 seconds; a permission error stops `agy` and pauses every model of that account. Pauses survive a restart, and an automatic replay after a server restart is skipped. Nothing retries.
 5. **Selected sign-in only.** Exactly the [method you chose](./sign-in.md); ambient Google credentials are removed from `agy`'s environment.
-6. **One account per session**, chosen by you. Nothing switches, rotates or pools accounts.
+6. **Manual account selection.** No automatic switching, rotation or pooling.
 
 ## Google's terms
 
@@ -69,7 +69,7 @@ How each part of the plugin uses `agy`:
 
 The flags the plugin passes are `agy acp`'s own (`--stdio`, `--process-per-session`, `--add-dir`, `--gemini_dir`, `--app_data_dir`). For extra accounts it also sets `GEMINI_HOME` and `agy`'s `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, which make `agy` keep that account's login in a file in its own folder instead of the OS keyring. Both are `agy`'s own settings and change where `agy` stores data, not how it runs; the file-storage setting is in `agy`'s release notes but not yet on the public docs pages.
 
-The Terms no longer say anything about several accounts of one person. The plugin still keeps each session on the account you picked and never switches accounts by itself, for example on a quota error: that is the line the earlier FAQ drew ("automating account switching"), and section 6(c) still forbids sharing or pooling entitlements across users.
+Each Antigravity conversation stays on its original account. The plugin never switches accounts by itself, including on a quota error. Section 6(c) forbids sharing or pooling entitlements across users.
 
 **You are responsible for following Google's terms**: every request uses your account and its quota. To avoid the question entirely, use the **Gemini API key** or **Agent Platform** sign-in method.
 

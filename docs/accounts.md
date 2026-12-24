@@ -56,11 +56,11 @@ Your main account is whatever `agy` itself is signed in to. You have two options
 
 `main off` is useful when you only want the named accounts: OpenCode then never starts `agy` for the main login, and the quota section skips it. Sessions that used it stay readable but can't continue.
 
-## One account per session
+## One conversation per account
 
-The first interactive request binds the session to the selected Antigravity provider. Switching between models **of the same account** keeps the conversation. Other Antigravity accounts decline to continue it, even after a reset or compaction. Removing and re-adding a name creates a new provider ID so the new login cannot inherit the old provider's sessions. The plugin cannot tell which Google identity you choose in `agy`'s sign-in window; use a separate provider for each identity.
+Switching between models **of the same account** keeps the conversation. To use a different account in the same visible chat, select it yourself and [review the handoff](./usage.md#sessions-with-other-models). Each account keeps its own Antigravity session ID. Removing and re-adding a name creates a new provider ID so the new login cannot inherit the old provider's sessions. The plugin cannot tell which Google identity you choose in `agy`'s sign-in window; use a separate provider for each identity.
 
-This is deliberate: moving a conversation between accounts would amount to switching accounts automatically, which Google's FAQ has warned against. See [Google's terms](./how-it-works.md#googles-terms).
+Quota errors never trigger account switching. See [Google's terms](./how-it-works.md#googles-terms).
 
 ## What each account shares and keeps separate
 

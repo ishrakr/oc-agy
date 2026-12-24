@@ -544,13 +544,13 @@ function isSanitizerPlaceholder(msg: LanguageModelV3Prompt[number]): boolean {
   )
 }
 
-/**
- * Detects OpenCode session history produced by non-ACP models. Antigravity
- * owns its own session history and is never handed another model's
- * conversation, so such a session stays locked to that model (as T3 Code
- * keeps a thread on one provider): the user starts a new session instead.
- * Plugin notices and compaction placeholders are not another model's turns.
- */
+/** Only the most recent substantive reply determines whether we are switching. */
+export function returningFromOtherProvider(prompt: LanguageModelV3Prompt, providerID: string): boolean {
+  const last = prompt.findLast(m => m.role === "assistant" && m.content.length > 0 && !isLocalStatusMessage(m) && !isSanitizerPlaceholder(m))
+  return !!last && !hasAcpMarker(last, providerID)
+}
+
+/** Any foreign turn anywhere rules out replaying history on rewind. */
 export function hasNonAcpAssistantHistory(prompt: LanguageModelV3Prompt, providerID?: string): boolean {
   for (const msg of prompt) {
     if (msg.role !== "assistant" || !Array.isArray(msg.content)) continue
