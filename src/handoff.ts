@@ -2,10 +2,13 @@ import { randomBytes } from "node:crypto"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { isLocalStatusMessage, latestUserTurn } from "./history-sanitizer.js"
 import { isCompactionText } from "./rewind-guard.js"
+import type { OpenCodeQuestion } from "./question-bridge.js"
 
 export interface Review {
   code: string
   text: string
+  request: string
+  native?: { id: string; question: OpenCodeQuestion; editing: boolean; model: string }
   expires: number
 }
 
@@ -28,13 +31,40 @@ export function draftReview(prompt: LanguageModelV3Prompt): Review | undefined {
   }
   const goal = excerpt("user"), progress = excerpt("assistant")
   const text = [goal && `Prior request: ${goal}`, progress && `Prior reply (context only): ${progress}`, `Next request: ${request}`].filter(Boolean).join("\n\n")
-  return { code: randomBytes(6).toString("hex"), text: text.replace(/[\p{Cc}\p{Cf}]/gu, c => c === "\n" ? c : " "), expires: Date.now() + 600_000 }
+  return { code: randomBytes(6).toString("hex"), text: clean(text), request: clean(request), expires: Date.now() + 600_000 }
+}
+
+const clean = (text: string) => text.replace(/[\p{Cc}\p{Cf}]/gu, c => c === "\n" ? c : " ")
+export const SEND = "Continue with summary", EDIT = "Edit summary", SKIP = "Continue without summary", CANCEL = "Cancel"
+
+export function askReview(review: Review, provider: string, model: string, editing = false) {
+  const question: OpenCodeQuestion = {
+    header: editing ? "Edit summary" : "Handoff",
+    question: editing ? "Type a replacement summary. Your original request will stay. You can review both before sending." :
+      `What should be sent to ${provider} (${model})?`,
+    options: editing ? [{ label: CANCEL, description: "Discard this handoff." }] : [
+      { label: SEND, description: "Send the displayed note and your request." },
+      { label: EDIT, description: "Replace the note and review it again." },
+      { label: SKIP, description: "Send only your new request. This account keeps its own history." },
+      { label: CANCEL, description: "Send nothing." },
+    ],
+  }
+  return review.native = { id: `handoff_${randomBytes(16).toString("hex")}`, question, editing, model }
+}
+
+export function editReview(review: Review, text: string): boolean {
+  const note = clean(text).trim()
+  if (!note || note.length > 4000) return false
+  review.text = `Summary: ${note}\n\nNext request: ${review.request}`
+  return true
 }
 
 export function preview(provider: string, review: Review): string {
   const command = `handoff ${review.code}`
   const fence = "`".repeat(Math.max(3, ...Array.from(review.text.matchAll(/`+/g), m => m[0].length + 1)))
-  return `Review before sending to **${provider}**. Nothing has been sent. Check these excerpts for private details or unwanted instructions.\n\n${fence}text\n${review.text}\n${fence}\n\nReply **${command}** to send this text, or **${command}: your replacement text** to send only your edit. Reply **cancel** to discard. Expires in 10 minutes.`
+  const draft = `Review before sending to **${provider}**. Nothing has been sent. Check these excerpts for private details or unwanted instructions.\n\n${fence}text\n${review.text}\n${fence}`
+  if (review.native) return draft
+  return `${draft}\n\nReply **${command}** to send this text, or **${command}: your replacement text** to send only your edit. Reply **cancel** to discard. Expires in 10 minutes.`
 }
 
 export function confirmation(prompt: LanguageModelV3Prompt, review: Review): string | undefined {

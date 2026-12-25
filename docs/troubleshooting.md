@@ -34,7 +34,7 @@ Then send your message again. If the account's models are missing from the picke
 
 ## "No handoff was sent"
 
-Send a fresh text request under 4,000 characters without files. Use the new confirmation code in the same chat with the same account. See [reviewed handoffs](./usage.md#sessions-with-other-models).
+Send a fresh text request under 4,000 characters without files. Approve the new question or use the fallback confirmation code in the same chat with the same account. See [reviewed handoffs](./usage.md#sessions-with-other-models).
 
 ## "Antigravity did not accept the model ..."
 

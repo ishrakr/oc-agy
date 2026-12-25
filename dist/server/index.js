@@ -12821,17 +12821,47 @@ function draftReview(prompt) {
   const text = [goal && `Prior request: ${goal}`, progress && `Prior reply (context only): ${progress}`, `Next request: ${request}`].filter(Boolean).join(`
 
 `);
-  return { code: randomBytes2(6).toString("hex"), text: text.replace(/[\p{Cc}\p{Cf}]/gu, (c) => c === `
-` ? c : " "), expires: Date.now() + 600000 };
+  return { code: randomBytes2(6).toString("hex"), text: clean(text), request: clean(request), expires: Date.now() + 600000 };
+}
+var clean = (text) => text.replace(/[\p{Cc}\p{Cf}]/gu, (c) => c === `
+` ? c : " ");
+var SEND = "Continue with summary";
+var EDIT = "Edit summary";
+var SKIP = "Continue without summary";
+var CANCEL = "Cancel";
+function askReview(review, provider, model, editing = false) {
+  const question = {
+    header: editing ? "Edit summary" : "Handoff",
+    question: editing ? "Type a replacement summary. Your original request will stay. You can review both before sending." : `What should be sent to ${provider} (${model})?`,
+    options: editing ? [{ label: CANCEL, description: "Discard this handoff." }] : [
+      { label: SEND, description: "Send the displayed note and your request." },
+      { label: EDIT, description: "Replace the note and review it again." },
+      { label: SKIP, description: "Send only your new request. This account keeps its own history." },
+      { label: CANCEL, description: "Send nothing." }
+    ]
+  };
+  return review.native = { id: `handoff_${randomBytes2(16).toString("hex")}`, question, editing, model };
+}
+function editReview(review, text) {
+  const note = clean(text).trim();
+  if (!note || note.length > 4000)
+    return false;
+  review.text = `Summary: ${note}
+
+Next request: ${review.request}`;
+  return true;
 }
 function preview(provider, review) {
   const command = `handoff ${review.code}`;
   const fence = "`".repeat(Math.max(3, ...Array.from(review.text.matchAll(/`+/g), (m) => m[0].length + 1)));
-  return `Review before sending to **${provider}**. Nothing has been sent. Check these excerpts for private details or unwanted instructions.
+  const draft = `Review before sending to **${provider}**. Nothing has been sent. Check these excerpts for private details or unwanted instructions.
 
 ${fence}text
 ${review.text}
-${fence}
+${fence}`;
+  if (review.native)
+    return draft;
+  return `${draft}
 
 Reply **${command}** to send this text, or **${command}: your replacement text** to send only your edit. Reply **cancel** to discard. Expires in 10 minutes.`;
 }
@@ -14893,7 +14923,7 @@ ${JSON.stringify(rawInput)}`);
       s.activeTurn = undefined;
     }
   }
-  createImmediateTextStream(text, rawFinish) {
+  createImmediateTextStream(text, rawFinish, native) {
     const id = "t_1";
     const localMeta = { providerMetadata: { [this.providerID]: { localStatus: true } } };
     return new ReadableStream({
@@ -14910,9 +14940,17 @@ ${JSON.stringify(rawInput)}`);
           id,
           ...localMeta
         });
+        if (native) {
+          const id = native.id, toolName = OPENCODE_QUESTION_TOOL;
+          const input = JSON.stringify({ questions: [native.question] });
+          controller.enqueue({ type: "tool-input-start", id, toolName, providerExecuted: false });
+          controller.enqueue({ type: "tool-input-delta", id, delta: input });
+          controller.enqueue({ type: "tool-input-end", id });
+          controller.enqueue({ type: "tool-call", toolCallId: id, toolName, input, providerExecuted: false, ...localMeta });
+        }
         controller.enqueue({
           type: "finish",
-          finishReason: { unified: "stop", raw: rawFinish },
+          finishReason: { unified: native ? "tool-calls" : "stop", raw: rawFinish },
           usage: buildUsage(),
           ...localMeta
         });
@@ -15041,8 +15079,34 @@ ${JSON.stringify(rawInput)}`);
         const pendingReview = s.review;
         s.review = undefined;
         const lastReply = options.prompt.findLast((m) => m.role === "assistant");
-        const samePreview = pendingReview && lastReply?.role === "assistant" && lastReply.content.flatMap((p) => p.type === "text" ? [p.text] : []).join("").trim() === preview(bridge.providerID, pendingReview);
-        const reviewed = samePreview ? confirmation(options.prompt, pendingReview) : undefined;
+        const samePreview = pendingReview && !pendingReview.native && lastReply?.role === "assistant" && lastReply.content.flatMap((p) => p.type === "text" ? [p.text] : []).join("").trim() === preview(bridge.providerID, pendingReview);
+        let reviewed = samePreview ? confirmation(options.prompt, pendingReview) : undefined;
+        const ask = (draft, editing = false) => {
+          s.review = draft;
+          const native = askReview(draft, bridge.providerID, modelID, editing);
+          const text = editing ? "Enter your new summary using the custom answer field." : preview(bridge.providerID, draft);
+          return { stream: bridge.createImmediateTextStream(text, "tool_calls", native) };
+        };
+        if (pendingReview?.native && !latest) {
+          const { id, question, editing, model } = pendingReview.native;
+          const last = options.prompt.findLast((m) => m.role !== "system");
+          if (model !== modelID || Date.now() >= pendingReview.expires || last?.role !== "tool" || last.content.length !== 1 || lastReply?.role !== "assistant" || !lastReply.content.some((p) => p.type === "tool-call" && p.toolName === OPENCODE_QUESTION_TOOL && p.toolCallId === id))
+            return cancelled();
+          const result = extractToolResultsFromPrompt([last], new Set([id])).get(id);
+          const answer = result && !result.isError ? parseQuestionToolAnswers(result.text, [question])?.[0]?.[0] : undefined;
+          if (!answer || answer === CANCEL)
+            return cancelled();
+          if (editing) {
+            if (!editReview(pendingReview, answer))
+              return cancelled();
+            return ask(pendingReview);
+          }
+          if (answer === EDIT)
+            return ask(pendingReview, true);
+          if (answer !== SEND && answer !== SKIP)
+            return cancelled();
+          reviewed = answer === SEND ? pendingReview.text : pendingReview.request;
+        }
         const first = latest?.[0];
         if (first?.type === "text" && !reviewed) {
           if (pendingReview && first.text.trim().toLowerCase() === "cancel")
@@ -15053,12 +15117,14 @@ ${JSON.stringify(rawInput)}`);
         }
         const review = () => {
           s.review = draftReview(options.prompt);
+          if (s.review && s.contextSnapshot?.hasQuestionTool)
+            return ask(s.review);
           return { stream: bridge.createImmediateTextStream(s.review ? preview(bridge.providerID, s.review) : FOREIGN_HISTORY_MESSAGE, "foreign_history") };
         };
         if (!reviewed && latest && returningFromOtherProvider(options.prompt, bridge.providerID))
           return review();
-        const receipts = !latest && s.delegationIds ? extractToolResultsFromPrompt(options.prompt, s.delegationIds, "subagent") : undefined;
-        if (!latest && !receipts?.size) {
+        const receipts = !reviewed && !latest && s.delegationIds ? extractToolResultsFromPrompt(options.prompt, s.delegationIds, "subagent") : undefined;
+        if (!reviewed && !latest && !receipts?.size) {
           return { stream: bridge.createImmediateTextStream("Send a new message to continue.", "no_user_turn") };
         }
         const receiptText = receipts?.size ? JSON.stringify([...receipts.values()].map(({ text, isError }) => ({

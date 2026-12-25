@@ -116,7 +116,9 @@ Use the model picker in the same chat. Models on one Antigravity account share i
 
 1. Select the destination Antigravity account and send a short text request, such as `Run the refund test next`. Attach files on a later turn.
 2. Review the local draft. It quotes recent text from the chat and your request. Check for secrets and unwanted instructions. It does not call a model to summarize the chat.
-3. Reply with the displayed `handoff` code to send the draft. To replace the **whole** draft, append a colon and your text, for example `handoff 123456abcdef: Checkout changed in cart.ts. Run the refund test.` Reply `cancel` to discard. Codes expire after ten minutes, on another turn on that account, or on reload.
+3. Choose **Continue with summary** to send the draft, **Continue without summary** to send only your new request, or **Cancel** to discard it. **Edit summary** opens a custom answer field. Enter a replacement note, then review it alongside your original request before sending. Approval continues the request automatically.
+
+When OpenCode does not offer the question tool, reply with the displayed `handoff` code to send the draft. To replace the **whole** draft, append a colon and your text, for example `handoff 123456abcdef: Checkout changed in cart.ts. Run the refund test.` Reply `cancel` to discard. Reviews expire after ten minutes, on another turn on that account, or on reload.
 
 No transcript, old attachments, tool results or reasoning are automatically forwarded to the destination Antigravity account. Each account still has access to project files. In chats with reviewed handoffs, rewinding starts a fresh conversation without replaying earlier messages. The review applies **when entering Antigravity**. If you select a non-Antigravity provider, OpenCode can send it the visible chat history, including drafts and Antigravity tool calls and results converted to text.
 

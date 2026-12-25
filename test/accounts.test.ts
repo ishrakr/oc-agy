@@ -484,6 +484,58 @@ describe("account bridges", () => {
     } finally { await Promise.all([main.disposeAll(), work.disposeAll()]) }
   })
 
+  test("native handoffs require a matching answer and send only the approved text once", async () => {
+    const sent: string[] = []
+    const b = new SessionBridgeManager(makeCtx(), "/tmp/acp-test-dir", {
+      createProc: () => ({ isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "private" }), setModel: async () => {}, setMode: async () => {},
+        closeSession: async () => {}, dispose: async () => {}, notifyCancel: () => {},
+        prompt: async (_id: string, blocks: any[]) => {
+          sent.push(blocks.at(-1).text); return { stopReason: "end_turn" }
+        },
+      } as any),
+    })
+    const lm = b.createLanguageModel("gemini-4-neon")
+    const run = async (id: string) => {
+      b.updateContextSnapshot(id, { agent: "build", hasQuestionTool: true })
+      const prompt: any[] = [{ role: "assistant", content: [{ type: "text", text: "Previous work" }] },
+        { role: "user", content: [{ type: "text", text: "Run tests" }] }]
+      const step = async () => readAll((await lm.doStream({ prompt, headers: {
+        "x-opencode-session-id": id, "x-opencode-request-kind": "primary",
+      } } as any)).stream)
+      let parts = await step()
+      expect(parts.at(-1).finishReason.unified).toBe("tool-calls")
+      expect(parts.find(p => p.type === "text-delta").delta).not.toMatch(/handoff [a-f0-9]{12}/)
+      const answer = async (choice: string, wrong = false) => {
+        const call = parts.find(p => p.type === "tool-call")
+        const question = JSON.parse(call.input).questions[0].question
+        const value = `User has answered your questions: "${question}"="${choice}". You can now continue with the user's answers in mind.`
+        prompt.push({ role: "assistant", content: [call] }, { role: "tool", content: [{ type: "tool-result", toolName: "question",
+          toolCallId: wrong ? "wrong" : call.toolCallId, output: { type: "text", value } }] })
+        parts = await step()
+        return parts
+      }
+      return { answer, step }
+    }
+    try {
+      await (await run("cancel")).answer("Cancel")
+      await (await run("wrong")).answer("Continue with summary", true)
+      await (await run("unknown")).answer("yes")
+      const edit = await run("edit")
+      await edit.answer("Edit summary")
+      const changed = await edit.answer("Revised note")
+      expect(changed.find(p => p.type === "text-delta").delta).toContain("Revised note")
+      expect(sent).toEqual([])
+      await edit.answer("Continue with summary")
+      await edit.step()
+      expect(sent).toEqual(["Summary: Revised note\n\nNext request: Run tests"])
+      await (await run("skip")).answer("Continue without summary")
+      expect(sent.at(-1)).toBe("Run tests")
+      await (await run("full")).answer("Continue with summary")
+      expect(sent.at(-1)).toBe("Prior reply (context only): Previous work\n\nNext request: Run tests")
+    } finally { await b.disposeAll() }
+  })
+
   test("a signed-out account says how to sign in", async () => {
     const bridge = new SessionBridgeManager(makeCtx(), "/tmp/acp-test-dir", {
       account: { id: "spare", name: "Spare", home: "/acct/spare" },

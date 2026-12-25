@@ -42,7 +42,7 @@ import {
   latestUserTurn,
   isSyntheticRestartAfterError,
 } from "./history-sanitizer.js"
-import { confirmation, draftReview, preview, type Review } from "./handoff.js"
+import { askReview, CANCEL, confirmation, draftReview, EDIT, editReview, preview, SEND, SKIP, type Review } from "./handoff.js"
 import { MAIN_ACCOUNT_ID, accountProviderID, stateDir } from "./accounts.js"
 import { accountIdOfProvider } from "./account-ids.js"
 import type { AcpMode, AcpSessionState } from "./rpc.js"
@@ -2426,6 +2426,7 @@ export class SessionBridgeManager {
   private createImmediateTextStream(
     text: string,
     rawFinish: string,
+    native?: Review["native"],
   ): ReadableStream<LanguageModelV3StreamPart> {
     // Local harness statuses (cooldown blocks, restarts, missing CLI), not
     // turns that ran through `agy acp`. Tagged with a localStatus marker so
@@ -2446,9 +2447,17 @@ export class SessionBridgeManager {
           id,
           ...localMeta,
         })
+        if (native) {
+          const id = native.id, toolName = OPENCODE_QUESTION_TOOL
+          const input = JSON.stringify({ questions: [native.question] })
+          controller.enqueue({ type: "tool-input-start", id, toolName, providerExecuted: false })
+          controller.enqueue({ type: "tool-input-delta", id, delta: input })
+          controller.enqueue({ type: "tool-input-end", id })
+          controller.enqueue({ type: "tool-call", toolCallId: id, toolName, input, providerExecuted: false, ...localMeta })
+        }
         controller.enqueue({
           type: "finish",
-          finishReason: { unified: "stop", raw: rawFinish },
+          finishReason: { unified: native ? "tool-calls" : "stop", raw: rawFinish },
           usage: buildUsage(),
           ...localMeta,
         })
@@ -2595,9 +2604,32 @@ export class SessionBridgeManager {
         const pendingReview = s.review
         s.review = undefined
         const lastReply = options.prompt.findLast(m => m.role === "assistant")
-        const samePreview = pendingReview && lastReply?.role === "assistant" &&
+        const samePreview = pendingReview && !pendingReview.native && lastReply?.role === "assistant" &&
           lastReply.content.flatMap(p => p.type === "text" ? [p.text] : []).join("").trim() === preview(bridge.providerID, pendingReview)
-        const reviewed = samePreview ? confirmation(options.prompt, pendingReview) : undefined
+        let reviewed = samePreview ? confirmation(options.prompt, pendingReview) : undefined
+        const ask = (draft: Review, editing = false) => {
+          s.review = draft
+          const native = askReview(draft, bridge.providerID, modelID, editing)
+          const text = editing ? "Enter your new summary using the custom answer field." : preview(bridge.providerID, draft)
+          return { stream: bridge.createImmediateTextStream(text, "tool_calls", native) }
+        }
+        if (pendingReview?.native && !latest) {
+          const { id, question, editing, model } = pendingReview.native
+          const last = options.prompt.findLast(m => m.role !== "system")
+          if (model !== modelID || Date.now() >= pendingReview.expires || last?.role !== "tool" ||
+              last.content.length !== 1 || lastReply?.role !== "assistant" ||
+              !lastReply.content.some(p => p.type === "tool-call" && p.toolName === OPENCODE_QUESTION_TOOL && p.toolCallId === id)) return cancelled()
+          const result = extractToolResultsFromPrompt([last], new Set([id])).get(id)
+          const answer = result && !result.isError ? parseQuestionToolAnswers(result.text, [question])?.[0]?.[0] : undefined
+          if (!answer || answer === CANCEL) return cancelled()
+          if (editing) {
+            if (!editReview(pendingReview, answer)) return cancelled()
+            return ask(pendingReview)
+          }
+          if (answer === EDIT) return ask(pendingReview, true)
+          if (answer !== SEND && answer !== SKIP) return cancelled()
+          reviewed = answer === SEND ? pendingReview.text : pendingReview.request
+        }
         const first = latest?.[0]
         if (first?.type === "text" && !reviewed) {
           if (pendingReview && first.text.trim().toLowerCase() === "cancel") return cancelled()
@@ -2607,12 +2639,13 @@ export class SessionBridgeManager {
         }
         const review = () => {
           s.review = draftReview(options.prompt)
+          if (s.review && s.contextSnapshot?.hasQuestionTool) return ask(s.review)
           return { stream: bridge.createImmediateTextStream(s.review ? preview(bridge.providerID, s.review) : FOREIGN_HISTORY_MESSAGE, "foreign_history") }
         }
         if (!reviewed && latest && returningFromOtherProvider(options.prompt, bridge.providerID)) return review()
-        const receipts = !latest && s.delegationIds
+        const receipts = !reviewed && !latest && s.delegationIds
           ? extractToolResultsFromPrompt(options.prompt, s.delegationIds, "subagent") : undefined
-        if (!latest && !receipts?.size) {
+        if (!reviewed && !latest && !receipts?.size) {
           return { stream: bridge.createImmediateTextStream("Send a new message to continue.", "no_user_turn") }
         }
         const receiptText = receipts?.size ? JSON.stringify([...receipts.values()].map(({ text, isError }) => ({
