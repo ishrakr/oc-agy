@@ -12228,9 +12228,14 @@ function sanitizeForAcpModel(messages, providerID) {
           const record = holder?.[field];
           if (!record || typeof record !== "object" || record[providerID] !== undefined)
             continue;
-          const previous = Object.keys(record).find((key) => accountIdOfProvider(key) === accountId);
-          if (previous)
-            holder[field] = { ...record, [providerID]: record[previous] };
+          const sameAccount = Object.keys(record).find((key) => accountIdOfProvider(key) === accountId);
+          if (sameAccount) {
+            holder[field] = { ...record, [providerID]: record[sameAccount] };
+            continue;
+          }
+          const localKey = Object.keys(record).find((key) => isAntigravityProvider(key) && record[key]?.localStatus === true && record[key]?.acp !== true);
+          if (localKey)
+            holder[field] = { ...record, [providerID]: { localStatus: true } };
         }
       }
     }
@@ -12564,9 +12569,24 @@ function isLocalStatusMessage(msg) {
     const meta = antigravityEntry(holder.providerMetadata) ?? antigravityEntry(holder.providerOptions);
     return !!meta && typeof meta === "object" && meta.localStatus === true;
   };
+  const isHandoffQuestionCall = (part) => part?.type === "tool-call" && (part.toolName ?? part.name) === "question" && typeof (part.toolCallId ?? part.id) === "string" && String(part.toolCallId ?? part.id).startsWith("handoff_");
   if (msg.role !== "assistant")
     return false;
-  return check(msg) || msg.content.length > 0 && msg.content.every(check);
+  if (check(msg))
+    return true;
+  if (msg.content.length === 0)
+    return false;
+  let sawLocal = false;
+  for (const part of msg.content) {
+    if (check(part)) {
+      sawLocal = true;
+      continue;
+    }
+    if (isHandoffQuestionCall(part))
+      continue;
+    return false;
+  }
+  return sawLocal;
 }
 function isSyntheticRestartAfterError(prompt) {
   const nonSystem = prompt.filter((m) => m.role !== "system");
@@ -12797,50 +12817,112 @@ import { pathToFileURL } from "node:url";
 
 // src/handoff.ts
 import { randomBytes as randomBytes2 } from "node:crypto";
-function draftReview(prompt) {
+var HANDOFF_TTL_MS = 600000;
+var HANDOFF_CODE_RE = /^handoff\s+([a-f0-9]{12})(?=$|\s|:)/i;
+var HANDOFF_COMMAND_RE = /^handoff\s+([a-f0-9]{12})(?::([\s\S]*))?$/i;
+var clean = (text) => text.replace(/\r\n?/g, `
+`).replace(/[\p{Cc}\p{Cf}]/gu, (c) => c === `
+` ? c : " ");
+function stripInjectedSystemText(text) {
+  let out = text;
+  while (/^\s*<system-(?:update|reminder)\b[^>]*>/i.test(out)) {
+    const close = /<\/system-(?:update|reminder)>\s*/i.exec(out);
+    if (!close)
+      return "";
+    out = out.slice(close.index + close[0].length);
+  }
+  while (/<\/system-(?:update|reminder)>\s*$/i.test(out)) {
+    const openIdx = out.search(/<system-(?:update|reminder)\b[^>]*>(?![\s\S]*<system-(?:update|reminder)\b)/i);
+    if (openIdx < 0)
+      break;
+    out = out.slice(0, openIdx);
+  }
+  return out.trim();
+}
+function isSyntheticUserMessage(msg) {
+  if (msg.role !== "user" || !Array.isArray(msg.content) || msg.content.length === 0)
+    return false;
+  return msg.content.every((p) => p.type === "text" && (!p.text.trim() || !stripInjectedSystemText(p.text)));
+}
+function extractLatestUserText(prompt) {
   const parts = latestUserTurn(prompt);
   if (!parts || parts.some((p) => p.type !== "text"))
     return;
-  const request = parts.map((p) => p.type === "text" ? p.text : "").join(`
+  const texts = parts.map((p) => p.type === "text" ? stripInjectedSystemText(p.text) : "").filter(Boolean);
+  const joined = texts.join(`
 `).trim();
-  if (!request || request.length > 4000 || /^handoff\b/i.test(request))
+  return joined || undefined;
+}
+function truncateText2(text, max) {
+  if (text.length <= max)
+    return text;
+  let cut = max - 1;
+  const code = text.charCodeAt(cut - 1);
+  if (code >= 55296 && code <= 56319)
+    cut--;
+  return text.slice(0, cut) + "…";
+}
+var SKIP_USER_EXCERPT = /^(?:handoff\s+[a-f0-9]{12}\b|cancel$|The server restarted while you were working\.)/i;
+var SKIP_ASSISTANT_EXCERPT = /^(?:Review before sending to |Enter your new summary using the custom answer field\.|Antigravity request cancelled\.|Handoff (?:cancelled|review expired)\b|No handoff was sent\.|Replacement summary must |Send a new message to continue\.|Antigravity ACP |The server restarted|\[Prior assistant step\])/i;
+function draftReview(prompt) {
+  const request = extractLatestUserText(prompt);
+  if (!request || request.length > 4000 || HANDOFF_CODE_RE.test(request))
     return;
-  const previous = prompt.slice(0, prompt.findLastIndex((m) => m.role === "user"));
-  const excerpt = (role) => {
-    for (let i = previous.length - 1;i >= 0; i--) {
+  const lastUserIdx = prompt.findLastIndex((m) => m.role === "user");
+  const previous = prompt.slice(0, Math.max(lastUserIdx, 0));
+  const excerpt = (role, fromIndex) => {
+    for (let i = fromIndex;i >= 0; i--) {
       const m = previous[i];
       if (m.role !== role || isLocalStatusMessage(m))
         continue;
-      const text = m.content.flatMap((p) => p.type === "text" && !isCompactionText(p.text) ? [p.text] : []).join(" ").trim();
-      if (!text || /^(?:handoff\b|cancel$|Review before sending to |The server restarted|\[Prior assistant step\])/i.test(text))
+      const text = m.content.flatMap((p) => {
+        if (p.type !== "text" || isCompactionText(p.text))
+          return [];
+        const stripped = role === "user" ? stripInjectedSystemText(p.text) : p.text.trim();
+        return stripped ? [stripped] : [];
+      }).join(" ").trim();
+      const skip = role === "user" ? SKIP_USER_EXCERPT : SKIP_ASSISTANT_EXCERPT;
+      if (!text || skip.test(text))
         continue;
-      return text.length > 450 ? text.slice(0, 449) + "…" : text;
+      return { text: truncateText2(text, 450), index: i };
     }
   };
-  const goal = excerpt("user"), progress = excerpt("assistant");
-  const text = [goal && `Prior request: ${goal}`, progress && `Prior reply (context only): ${progress}`, `Next request: ${request}`].filter(Boolean).join(`
+  const progress = excerpt("assistant", previous.length - 1);
+  const goal = excerpt("user", progress ? progress.index - 1 : previous.length - 1);
+  const text = [
+    goal && `Prior request: ${goal.text}`,
+    progress && `Prior reply (context only): ${progress.text}`,
+    `Next request: ${request}`
+  ].filter(Boolean).join(`
 
 `);
-  return { code: randomBytes2(6).toString("hex"), text: clean(text), request: clean(request), expires: Date.now() + 600000 };
+  return { code: randomBytes2(6).toString("hex"), text: clean(text), request: clean(request), expires: Date.now() + HANDOFF_TTL_MS };
 }
-var clean = (text) => text.replace(/[\p{Cc}\p{Cf}]/gu, (c) => c === `
-` ? c : " ");
 var SEND = "Continue with summary";
 var EDIT = "Edit summary";
 var SKIP = "Continue without summary";
 var CANCEL = "Cancel";
-function askReview(review, provider, model, editing = false) {
+function askReview(review, provider, model, editing = false, options) {
+  const target = options?.accountLabel ? `${options.accountLabel} (${provider})` : provider;
+  const modelLabel = options?.variant ? `${model} (${options.variant})` : model;
   const question = {
     header: editing ? "Edit summary" : "Handoff",
-    question: editing ? "Type a replacement summary. Your original request will stay. You can review both before sending." : `What should be sent to ${provider} (${model})?`,
-    options: editing ? [{ label: CANCEL, description: "Discard this handoff." }] : [
+    question: editing ? "Type a replacement summary. Your original request will stay. You can review both before sending." : `What should be sent to ${target} · ${modelLabel}?`,
+    options: editing ? [] : [
       { label: SEND, description: "Send the displayed note and your request." },
       { label: EDIT, description: "Replace the note and review it again." },
       { label: SKIP, description: "Send only your new request. This account keeps its own history." },
       { label: CANCEL, description: "Send nothing." }
     ]
   };
-  return review.native = { id: `handoff_${randomBytes2(16).toString("hex")}`, question, editing, model };
+  review.expires = Date.now() + HANDOFF_TTL_MS;
+  return review.native = {
+    id: `handoff_${randomBytes2(16).toString("hex")}`,
+    question,
+    editing,
+    model,
+    variant: options?.variant ?? ""
+  };
 }
 function editReview(review, text) {
   const note = clean(text).trim();
@@ -12851,10 +12933,11 @@ function editReview(review, text) {
 Next request: ${review.request}`;
   return true;
 }
-function preview(provider, review) {
+function preview(provider, review, accountLabel) {
   const command = `handoff ${review.code}`;
   const fence = "`".repeat(Math.max(3, ...Array.from(review.text.matchAll(/`+/g), (m) => m[0].length + 1)));
-  const draft = `Review before sending to **${provider}**. Nothing has been sent. Check these excerpts for private details or unwanted instructions.
+  const target = accountLabel ? `**${provider}** (${accountLabel})` : `**${provider}**`;
+  const draft = `Review before sending to ${target}. Nothing has been sent. Check these excerpts for private details or unwanted instructions.
 
 ${fence}text
 ${review.text}
@@ -12866,20 +12949,19 @@ ${fence}`;
 Reply **${command}** to send this text, or **${command}: your replacement text** to send only your edit. Reply **cancel** to discard. Expires in 10 minutes.`;
 }
 function confirmation(prompt, review) {
-  const last = prompt.findLast((m) => m.role !== "system");
-  if (Date.now() >= review.expires || last?.role !== "user" || last.content.length !== 1)
+  if (Date.now() >= review.expires)
     return;
-  const part = last.content[0];
-  if (part?.type !== "text")
+  const command = extractLatestUserText(prompt);
+  if (!command)
     return;
-  const command = part.text.trim(), prefix = `handoff ${review.code}`;
-  if (command === prefix)
+  const match = HANDOFF_COMMAND_RE.exec(command);
+  if (!match || match[1].toLowerCase() !== review.code)
+    return;
+  if (match[2] === undefined)
     return review.text;
-  if (command.startsWith(prefix + ":")) {
-    const replacement = command.slice(prefix.length + 1).trim();
-    if (replacement && replacement.length <= 5000)
-      return replacement;
-  }
+  const replacement = clean(match[2]).trim();
+  if (replacement && replacement.length <= 5000)
+    return replacement;
 }
 
 // src/question-bridge.ts
@@ -13393,20 +13475,30 @@ class SessionBridgeManager {
     }
     return previous;
   }
-  async ownsSession(sessionID, claim = false, reviewed = false) {
+  async resolveOwner(sessionID, claim = false, reviewed = false) {
     try {
-      let pending = ownerClaims.get(sessionID);
-      if (pending && reviewed)
-        return false;
-      if (!pending && claim) {
-        pending = this.sessionOwner(sessionID, true, reviewed).finally(() => ownerClaims.delete(sessionID));
-        ownerClaims.set(sessionID, pending);
+      while (ownerClaims.has(sessionID)) {
+        const existing = ownerClaims.get(sessionID);
+        if (!claim && !reviewed)
+          return await existing;
+        await existing.catch(() => {});
       }
-      const owner = await (pending ?? this.sessionOwner(sessionID, false));
-      return owner === this.providerID || !claim && owner === undefined;
+      if (claim) {
+        const pending = this.sessionOwner(sessionID, true, reviewed).finally(() => {
+          if (ownerClaims.get(sessionID) === pending)
+            ownerClaims.delete(sessionID);
+        });
+        ownerClaims.set(sessionID, pending);
+        return await pending;
+      }
+      return await this.sessionOwner(sessionID, false);
     } catch {
-      return false;
+      return "error";
     }
+  }
+  async ownsSession(sessionID, claim = false, reviewed = false) {
+    const owner = await this.resolveOwner(sessionID, claim, reviewed);
+    return owner === this.providerID || !claim && owner === undefined;
   }
   getModels() {
     return catalogs.get(this.account.id)?.models ?? this.catalog;
@@ -13815,7 +13907,7 @@ class SessionBridgeManager {
     s.lastError = null;
     return this.getState(sessionID);
   }
-  async resetSession(sessionID) {
+  async resetSession(sessionID, options) {
     const s = this.getOrCreateSession(sessionID);
     let releaseReset;
     const resetGate = new Promise((resolve) => {
@@ -13836,7 +13928,7 @@ class SessionBridgeManager {
         await this.handleInterrupt(sessionID, "Session reset by user");
       if (s.deliveryWrite)
         await s.deliveryWrite;
-      if (!s.deleted && await this.loadDeliveredTurns(sessionID) && !await this.ownsSession(sessionID, true) && await runPromise2(this.ctx.storage.get(`antigravity-acp:mixed:${sessionID}`)) !== true) {
+      if (!s.deleted && !options?.allowReviewedRewind && await this.loadDeliveredTurns(sessionID) && !await this.ownsSession(sessionID, true) && await runPromise2(this.ctx.storage.get(`antigravity-acp:mixed:${sessionID}`)) !== true) {
         throw new Error("Cannot verify this Antigravity session's account. Reset cancelled.");
       }
       if (s.proc) {
@@ -13964,6 +14056,7 @@ ${said}` : "Antigravity compacted its conversation." };
     if (!s)
       return;
     s.interruptGeneration++;
+    s.review = undefined;
     s.delegationIds = undefined;
     if (s.compactOutput && s.proc && s.acpSessionId)
       s.proc.notifyCancel(s.acpSessionId);
@@ -15076,29 +15169,50 @@ ${JSON.stringify(rawInput)}`);
           };
         }
         const latest = latestUserTurn(options.prompt);
+        const latestText = extractLatestUserText(options.prompt);
+        const hasRealLatestUser = Boolean(latestText || latest?.some((p) => p.type !== "text"));
+        const accountLabel = bridge.account.home ? `Antigravity (${bridge.account.name})` : "Antigravity (ACP)";
         const pendingReview = s.review;
         s.review = undefined;
         const lastReply = options.prompt.findLast((m) => m.role === "assistant");
-        const samePreview = pendingReview && !pendingReview.native && lastReply?.role === "assistant" && lastReply.content.flatMap((p) => p.type === "text" ? [p.text] : []).join("").trim() === preview(bridge.providerID, pendingReview);
+        const samePreview = Boolean(pendingReview && !pendingReview.native && lastReply?.role === "assistant" && lastReply.content.flatMap((p) => p.type === "text" ? [p.text] : []).join("").trim() === preview(bridge.providerID, pendingReview, accountLabel));
         let reviewed = samePreview ? confirmation(options.prompt, pendingReview) : undefined;
-        const ask = (draft, editing = false) => {
+        const ask = (draft, editing = false, customText) => {
+          if (!s.contextSnapshot?.hasQuestionTool) {
+            draft.native = undefined;
+            draft.expires = Date.now() + HANDOFF_TTL_MS;
+            s.review = draft;
+            return { stream: bridge.createImmediateTextStream(preview(bridge.providerID, draft, accountLabel), "foreign_history") };
+          }
           s.review = draft;
-          const native = askReview(draft, bridge.providerID, modelID, editing);
-          const text = editing ? "Enter your new summary using the custom answer field." : preview(bridge.providerID, draft);
+          const native = askReview(draft, bridge.providerID, modelID, editing, { accountLabel, variant });
+          const text = customText ?? (editing ? "Enter your new summary using the custom answer field." : preview(bridge.providerID, draft, accountLabel));
           return { stream: bridge.createImmediateTextStream(text, "tool_calls", native) };
         };
-        if (pendingReview?.native && !latest) {
-          const { id, question, editing, model } = pendingReview.native;
-          const last = options.prompt.findLast((m) => m.role !== "system");
-          if (model !== modelID || Date.now() >= pendingReview.expires || last?.role !== "tool" || last.content.length !== 1 || lastReply?.role !== "assistant" || !lastReply.content.some((p) => p.type === "tool-call" && p.toolName === OPENCODE_QUESTION_TOOL && p.toolCallId === id))
+        if (pendingReview?.native && !hasRealLatestUser) {
+          const { id, question, editing, model, variant: expectedVariant } = pendingReview.native;
+          const last = options.prompt.findLast((m) => m.role !== "system" && !isSyntheticUserMessage(m));
+          if (last?.role !== "tool" || last.content.length !== 1 || lastReply?.role !== "assistant" || !lastReply.content.some((p) => p.type === "tool-call" && p.toolName === OPENCODE_QUESTION_TOOL && p.toolCallId === id))
             return cancelled();
+          if (Date.now() >= pendingReview.expires) {
+            return { stream: bridge.createImmediateTextStream("Handoff review expired. Send your message again to review a new handoff.", "cancelled") };
+          }
+          if (model !== modelID || expectedVariant !== (variant ?? "")) {
+            return { stream: bridge.createImmediateTextStream("Handoff cancelled because the selected model changed. Send your message again to review a new handoff.", "cancelled") };
+          }
           const result = extractToolResultsFromPrompt([last], new Set([id])).get(id);
           const answer = result && !result.isError ? parseQuestionToolAnswers(result.text, [question])?.[0]?.[0] : undefined;
           if (!answer || answer === CANCEL)
             return cancelled();
           if (editing) {
-            if (!editReview(pendingReview, answer))
-              return cancelled();
+            if (!editReview(pendingReview, answer)) {
+              if (s.contextSnapshot?.hasQuestionTool) {
+                return ask(pendingReview, true, "Replacement summary must be non-empty and at most 4,000 characters. Enter a shorter summary using the custom answer field.");
+              }
+              return {
+                stream: bridge.createImmediateTextStream("Handoff cancelled: replacement summary must be non-empty and at most 4,000 characters.", "cancelled")
+              };
+            }
             return ask(pendingReview);
           }
           if (answer === EDIT)
@@ -15107,11 +15221,10 @@ ${JSON.stringify(rawInput)}`);
             return cancelled();
           reviewed = answer === SEND ? pendingReview.text : pendingReview.request;
         }
-        const first = latest?.[0];
-        if (first?.type === "text" && !reviewed) {
-          if (pendingReview && first.text.trim().toLowerCase() === "cancel")
+        if (latestText && !reviewed) {
+          if (samePreview && Date.now() < pendingReview.expires && latestText.toLowerCase() === "cancel")
             return cancelled();
-          if (/^handoff\s+[a-f0-9]{12}\b/i.test(first.text.trim())) {
+          if (HANDOFF_CODE_RE.test(latestText)) {
             return { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") };
           }
         }
@@ -15119,10 +15232,9 @@ ${JSON.stringify(rawInput)}`);
           s.review = draftReview(options.prompt);
           if (s.review && s.contextSnapshot?.hasQuestionTool)
             return ask(s.review);
-          return { stream: bridge.createImmediateTextStream(s.review ? preview(bridge.providerID, s.review) : FOREIGN_HISTORY_MESSAGE, "foreign_history") };
+          return { stream: bridge.createImmediateTextStream(s.review ? preview(bridge.providerID, s.review, accountLabel) : FOREIGN_HISTORY_MESSAGE, "foreign_history") };
         };
-        if (!reviewed && latest && returningFromOtherProvider(options.prompt, bridge.providerID))
-          return review();
+        const needsReview = !reviewed && !!latest && returningFromOtherProvider(options.prompt, bridge.providerID);
         const receipts = !reviewed && !latest && s.delegationIds ? extractToolResultsFromPrompt(options.prompt, s.delegationIds, "subagent") : undefined;
         if (!reviewed && !latest && !receipts?.size) {
           return { stream: bridge.createImmediateTextStream("Send a new message to continue.", "no_user_turn") };
@@ -15131,8 +15243,9 @@ ${JSON.stringify(rawInput)}`);
           text: text.slice(0, 8192),
           isError
         }))) : undefined;
-        s.delegationIds = undefined;
-        if (existingTurn)
+        if (!needsReview)
+          s.delegationIds = undefined;
+        if (!needsReview && existingTurn)
           await bridge.handleInterrupt(sessionID, "Superseded by new prompt");
         const interrupted = s.interruptGeneration;
         const stopped = () => s.deleted || bridge.disposed || options.abortSignal?.aborted || interrupted !== s.interruptGeneration;
@@ -15145,12 +15258,23 @@ ${JSON.stringify(rawInput)}`);
         if (s.compactOutput || s.foregroundCount || s.activeTurn) {
           return { stream: bridge.createImmediateTextStream("Antigravity is busy in this session.", "busy") };
         }
+        if (needsReview)
+          return review();
         bridge.untrackWarmedIdle(sessionID);
         s.foregroundCount = (s.foregroundCount ?? 0) + 1;
         s.idleSince = undefined;
         try {
-          if (!await bridge.ownsSession(sessionID, true, !!reviewed)) {
-            return reviewed || !latest ? { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") } : review();
+          if (!reviewed) {
+            const owner = await bridge.resolveOwner(sessionID, true, false);
+            if (owner !== bridge.providerID) {
+              const transferable = owner !== "invalid" && owner !== "error";
+              return !latest || !transferable ? { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") } : review();
+            }
+          } else {
+            const owner = await bridge.resolveOwner(sessionID, false, false);
+            if (owner === "invalid" || owner === "error") {
+              return { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") };
+            }
           }
           if (stopped())
             return cancelled();
@@ -15197,7 +15321,7 @@ ${JSON.stringify(rawInput)}`);
             const currentAcpId = s.acpSessionId ?? await bridge.runStorageGet(sessionID);
             if (currentAcpId === delivered.acpSessionId) {
               bridge.diag(s, "rewind: OpenCode history diverged from agy session; starting fresh");
-              await bridge.resetSession(sessionID);
+              await bridge.resetSession(sessionID, { allowReviewedRewind: !!reviewed });
               rewound = true;
             }
           }
@@ -15304,7 +15428,20 @@ ${JSON.stringify(rawInput)}`);
           }
           if (stopped() || isStaleInstall())
             return cancelled();
-          const allowReplay = rewound && !reviewed && !hasNonAcpAssistantHistory(options.prompt, bridge.providerID) && await runPromise2(bridge.ctx.storage.get(`antigravity-acp:mixed:${sessionID}`)) !== true;
+          if (reviewed && !await bridge.ownsSession(sessionID, true, true)) {
+            return { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") };
+          }
+          if (stopped() || isStaleInstall())
+            return cancelled();
+          let isMixed = true;
+          if (rewound && !reviewed && !hasNonAcpAssistantHistory(options.prompt, bridge.providerID)) {
+            try {
+              isMixed = await runPromise2(bridge.ctx.storage.get(`antigravity-acp:mixed:${sessionID}`)) === true;
+            } catch {
+              isMixed = true;
+            }
+          }
+          const allowReplay = rewound && !reviewed && !hasNonAcpAssistantHistory(options.prompt, bridge.providerID) && !isMixed;
           if (stopped() || isStaleInstall())
             return cancelled();
           const hasPriorTurns = options.prompt.some((m) => m.role === "assistant");

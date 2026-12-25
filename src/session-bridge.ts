@@ -42,7 +42,22 @@ import {
   latestUserTurn,
   isSyntheticRestartAfterError,
 } from "./history-sanitizer.js"
-import { askReview, CANCEL, confirmation, draftReview, EDIT, editReview, preview, SEND, SKIP, type Review } from "./handoff.js"
+import {
+  askReview,
+  CANCEL,
+  confirmation,
+  draftReview,
+  EDIT,
+  editReview,
+  extractLatestUserText,
+  HANDOFF_CODE_RE,
+  HANDOFF_TTL_MS,
+  isSyntheticUserMessage,
+  preview,
+  SEND,
+  SKIP,
+  type Review,
+} from "./handoff.js"
 import { MAIN_ACCOUNT_ID, accountProviderID, stateDir } from "./accounts.js"
 import { accountIdOfProvider } from "./account-ids.js"
 import type { AcpMode, AcpSessionState } from "./rpc.js"
@@ -639,19 +654,29 @@ export class SessionBridgeManager {
     return previous
   }
 
-  private async ownsSession(sessionID: string, claim = false, reviewed = false): Promise<boolean> {
+  private async resolveOwner(sessionID: string, claim = false, reviewed = false): Promise<string | undefined> {
     try {
-      let pending = ownerClaims.get(sessionID)
-      if (pending && reviewed) return false
-      if (!pending && claim) {
-        pending = this.sessionOwner(sessionID, true, reviewed).finally(() => ownerClaims.delete(sessionID))
-        ownerClaims.set(sessionID, pending)
+      while (ownerClaims.has(sessionID)) {
+        const existing = ownerClaims.get(sessionID)!
+        if (!claim && !reviewed) return await existing
+        await existing.catch(() => {})
       }
-      const owner = await (pending ?? this.sessionOwner(sessionID, false))
-      return owner === this.providerID || (!claim && owner === undefined)
+      if (claim) {
+        const pending = this.sessionOwner(sessionID, true, reviewed).finally(() => {
+          if (ownerClaims.get(sessionID) === pending) ownerClaims.delete(sessionID)
+        })
+        ownerClaims.set(sessionID, pending)
+        return await pending
+      }
+      return await this.sessionOwner(sessionID, false)
     } catch {
-      return false
+      return "error"
     }
+  }
+
+  private async ownsSession(sessionID: string, claim = false, reviewed = false): Promise<boolean> {
+    const owner = await this.resolveOwner(sessionID, claim, reviewed)
+    return owner === this.providerID || (!claim && owner === undefined)
   }
 
   /** The models this account may use. */
@@ -1136,7 +1161,10 @@ export class SessionBridgeManager {
     return this.getState(sessionID)
   }
 
-  async resetSession(sessionID: string): Promise<SessionPublicState> {
+  async resetSession(
+    sessionID: string,
+    options?: { readonly allowReviewedRewind?: boolean },
+  ): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
     // Publish the barrier before any await: even a stale start's retry must
     // wait for the previous process and its stored ID to be removed.
@@ -1155,7 +1183,7 @@ export class SessionBridgeManager {
       // A pre-upgrade session may only have a delivery record, even if
       // already warmed. Bind it before deleting that evidence.
       if (s.deliveryWrite) await s.deliveryWrite
-      if (!s.deleted && (await this.loadDeliveredTurns(sessionID)) && !(await this.ownsSession(sessionID, true)) &&
+      if (!s.deleted && !options?.allowReviewedRewind && (await this.loadDeliveredTurns(sessionID)) && !(await this.ownsSession(sessionID, true)) &&
           await Effect.runPromise(this.ctx.storage.get(`antigravity-acp:mixed:${sessionID}`)) !== true) {
         throw new Error("Cannot verify this Antigravity session's account. Reset cancelled.")
       }
@@ -1285,6 +1313,7 @@ export class SessionBridgeManager {
     const s = this.sessions.get(sessionID)
     if (!s) return
     s.interruptGeneration++
+    s.review = undefined
     s.delegationIds = undefined
     if (s.compactOutput && s.proc && s.acpSessionId) s.proc.notifyCancel(s.acpSessionId)
     if (!s.activeTurn) return
@@ -2601,48 +2630,80 @@ export class SessionBridgeManager {
         }
 
         const latest = latestUserTurn(options.prompt)
+        const latestText = extractLatestUserText(options.prompt)
+        const hasRealLatestUser = Boolean(latestText || latest?.some(p => p.type !== "text"))
+        const accountLabel = bridge.account.home ? `Antigravity (${bridge.account.name})` : "Antigravity (ACP)"
         const pendingReview = s.review
         s.review = undefined
         const lastReply = options.prompt.findLast(m => m.role === "assistant")
-        const samePreview = pendingReview && !pendingReview.native && lastReply?.role === "assistant" &&
-          lastReply.content.flatMap(p => p.type === "text" ? [p.text] : []).join("").trim() === preview(bridge.providerID, pendingReview)
-        let reviewed = samePreview ? confirmation(options.prompt, pendingReview) : undefined
-        const ask = (draft: Review, editing = false) => {
+        const samePreview = Boolean(
+          pendingReview &&
+          !pendingReview.native &&
+          lastReply?.role === "assistant" &&
+          lastReply.content.flatMap(p => p.type === "text" ? [p.text] : []).join("").trim() === preview(bridge.providerID, pendingReview, accountLabel),
+        )
+        let reviewed = samePreview ? confirmation(options.prompt, pendingReview!) : undefined
+        const ask = (draft: Review, editing = false, customText?: string) => {
+          if (!s.contextSnapshot?.hasQuestionTool) {
+            draft.native = undefined
+            draft.expires = Date.now() + HANDOFF_TTL_MS
+            s.review = draft
+            return { stream: bridge.createImmediateTextStream(preview(bridge.providerID, draft, accountLabel), "foreign_history") }
+          }
           s.review = draft
-          const native = askReview(draft, bridge.providerID, modelID, editing)
-          const text = editing ? "Enter your new summary using the custom answer field." : preview(bridge.providerID, draft)
+          const native = askReview(draft, bridge.providerID, modelID, editing, { accountLabel, variant })
+          const text = customText ?? (editing ? "Enter your new summary using the custom answer field." : preview(bridge.providerID, draft, accountLabel))
           return { stream: bridge.createImmediateTextStream(text, "tool_calls", native) }
         }
-        if (pendingReview?.native && !latest) {
-          const { id, question, editing, model } = pendingReview.native
-          const last = options.prompt.findLast(m => m.role !== "system")
-          if (model !== modelID || Date.now() >= pendingReview.expires || last?.role !== "tool" ||
+        if (pendingReview?.native && !hasRealLatestUser) {
+          const { id, question, editing, model, variant: expectedVariant } = pendingReview.native
+          const last = options.prompt.findLast(m => m.role !== "system" && !isSyntheticUserMessage(m))
+          if (last?.role !== "tool" ||
               last.content.length !== 1 || lastReply?.role !== "assistant" ||
               !lastReply.content.some(p => p.type === "tool-call" && p.toolName === OPENCODE_QUESTION_TOOL && p.toolCallId === id)) return cancelled()
+          if (Date.now() >= pendingReview.expires) {
+            return { stream: bridge.createImmediateTextStream("Handoff review expired. Send your message again to review a new handoff.", "cancelled") }
+          }
+          if (model !== modelID || expectedVariant !== (variant ?? "")) {
+            return { stream: bridge.createImmediateTextStream("Handoff cancelled because the selected model changed. Send your message again to review a new handoff.", "cancelled") }
+          }
           const result = extractToolResultsFromPrompt([last], new Set([id])).get(id)
           const answer = result && !result.isError ? parseQuestionToolAnswers(result.text, [question])?.[0]?.[0] : undefined
           if (!answer || answer === CANCEL) return cancelled()
           if (editing) {
-            if (!editReview(pendingReview, answer)) return cancelled()
+            if (!editReview(pendingReview, answer)) {
+              if (s.contextSnapshot?.hasQuestionTool) {
+                return ask(
+                  pendingReview,
+                  true,
+                  "Replacement summary must be non-empty and at most 4,000 characters. Enter a shorter summary using the custom answer field.",
+                )
+              }
+              return {
+                stream: bridge.createImmediateTextStream(
+                  "Handoff cancelled: replacement summary must be non-empty and at most 4,000 characters.",
+                  "cancelled",
+                ),
+              }
+            }
             return ask(pendingReview)
           }
           if (answer === EDIT) return ask(pendingReview, true)
           if (answer !== SEND && answer !== SKIP) return cancelled()
           reviewed = answer === SEND ? pendingReview.text : pendingReview.request
         }
-        const first = latest?.[0]
-        if (first?.type === "text" && !reviewed) {
-          if (pendingReview && first.text.trim().toLowerCase() === "cancel") return cancelled()
-          if (/^handoff\s+[a-f0-9]{12}\b/i.test(first.text.trim())) {
+        if (latestText && !reviewed) {
+          if (samePreview && Date.now() < pendingReview!.expires && latestText.toLowerCase() === "cancel") return cancelled()
+          if (HANDOFF_CODE_RE.test(latestText)) {
             return { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") }
           }
         }
         const review = () => {
           s.review = draftReview(options.prompt)
           if (s.review && s.contextSnapshot?.hasQuestionTool) return ask(s.review)
-          return { stream: bridge.createImmediateTextStream(s.review ? preview(bridge.providerID, s.review) : FOREIGN_HISTORY_MESSAGE, "foreign_history") }
+          return { stream: bridge.createImmediateTextStream(s.review ? preview(bridge.providerID, s.review, accountLabel) : FOREIGN_HISTORY_MESSAGE, "foreign_history") }
         }
-        if (!reviewed && latest && returningFromOtherProvider(options.prompt, bridge.providerID)) return review()
+        const needsReview = !reviewed && !!latest && returningFromOtherProvider(options.prompt, bridge.providerID)
         const receipts = !reviewed && !latest && s.delegationIds
           ? extractToolResultsFromPrompt(options.prompt, s.delegationIds, "subagent") : undefined
         if (!reviewed && !latest && !receipts?.size) {
@@ -2651,8 +2712,8 @@ export class SessionBridgeManager {
         const receiptText = receipts?.size ? JSON.stringify([...receipts.values()].map(({ text, isError }) => ({
           text: text.slice(0, 8192), isError,
         }))) : undefined
-        s.delegationIds = undefined
-        if (existingTurn) await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
+        if (!needsReview) s.delegationIds = undefined
+        if (!needsReview && existingTurn) await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
         const interrupted = s.interruptGeneration
         const stopped = () => s.deleted || bridge.disposed || options.abortSignal?.aborted || interrupted !== s.interruptGeneration
         await bridge.loadPersistedCooldown()
@@ -2667,6 +2728,7 @@ export class SessionBridgeManager {
         if (s.compactOutput || s.foregroundCount || s.activeTurn) {
           return { stream: bridge.createImmediateTextStream("Antigravity is busy in this session.", "busy") }
         }
+        if (needsReview) return review()
         // A real turn is starting on this session: it is no longer an idle
         // warmed session, so drop it from the LRU pool (eviction only bounds
         // sessions that never ran a turn).
@@ -2678,8 +2740,21 @@ export class SessionBridgeManager {
         s.foregroundCount = (s.foregroundCount ?? 0) + 1
         s.idleSince = undefined
         try {
-          if (!(await bridge.ownsSession(sessionID, true, !!reviewed))) {
-            return reviewed || !latest ? { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") } : review()
+          if (!reviewed) {
+            const owner = await bridge.resolveOwner(sessionID, true, false)
+            if (owner !== bridge.providerID) {
+              const transferable = owner !== "invalid" && owner !== "error"
+              return !latest || !transferable
+                ? { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") }
+                : review()
+            }
+          } else {
+            // Verify storage/ownership is transferable before spawning agy, but
+            // commit `owner` and `mixed` only after setup and model selection succeed.
+            const owner = await bridge.resolveOwner(sessionID, false, false)
+            if (owner === "invalid" || owner === "error") {
+              return { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") }
+            }
           }
           if (stopped()) return cancelled()
           // A quota-cancelled prompt resolves asynchronously server-side; don't
@@ -2757,7 +2832,7 @@ export class SessionBridgeManager {
           const currentAcpId = s.acpSessionId ?? (await bridge.runStorageGet(sessionID))
           if (currentAcpId === delivered.acpSessionId) {
             bridge.diag(s, "rewind: OpenCode history diverged from agy session; starting fresh")
-            await bridge.resetSession(sessionID)
+            await bridge.resetSession(sessionID, { allowReviewedRewind: !!reviewed })
             rewound = true
           }
         }
@@ -2883,8 +2958,19 @@ export class SessionBridgeManager {
           await bridge.runStorageSet(sessionID, acpSessionId)
         }
         if (stopped() || isStaleInstall()) return cancelled()
-        const allowReplay = rewound && !reviewed && !hasNonAcpAssistantHistory(options.prompt, bridge.providerID) &&
-          await Effect.runPromise(bridge.ctx.storage.get(`antigravity-acp:mixed:${sessionID}`)) !== true
+        if (reviewed && !(await bridge.ownsSession(sessionID, true, true))) {
+          return { stream: bridge.createImmediateTextStream(FOREIGN_HISTORY_MESSAGE, "foreign_history") }
+        }
+        if (stopped() || isStaleInstall()) return cancelled()
+        let isMixed = true
+        if (rewound && !reviewed && !hasNonAcpAssistantHistory(options.prompt, bridge.providerID)) {
+          try {
+            isMixed = (await Effect.runPromise(bridge.ctx.storage.get(`antigravity-acp:mixed:${sessionID}`))) === true
+          } catch {
+            isMixed = true
+          }
+        }
+        const allowReplay = rewound && !reviewed && !hasNonAcpAssistantHistory(options.prompt, bridge.providerID) && !isMixed
         if (stopped() || isStaleInstall()) return cancelled()
         const hasPriorTurns = options.prompt.some((m) => m.role === "assistant")
         const showResumeLost = (resumeLost || hadPendingResumeLost) && hasPriorTurns

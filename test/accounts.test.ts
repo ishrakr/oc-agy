@@ -22,7 +22,8 @@ import {
   withoutAmbientCredentials,
   writeAccounts,
 } from "../src/accounts.js"
-import { hasNonAcpAssistantHistory, isLocalStatusMessage } from "../src/history-sanitizer.js"
+import { hasNonAcpAssistantHistory, isLocalStatusMessage, sanitizeForAcpModel } from "../src/history-sanitizer.js"
+import { draftReview, confirmation } from "../src/handoff.js"
 import { FOREIGN_HISTORY_MESSAGE, SessionBridgeManager, deleteSessionData, resetSharedCatalogForTests } from "../src/session-bridge.js"
 
 function tempDir(): string {
@@ -534,6 +535,339 @@ describe("account bridges", () => {
       await (await run("full")).answer("Continue with summary")
       expect(sent.at(-1)).toBe("Prior reply (context only): Previous work\n\nNext request: Run tests")
     } finally { await b.disposeAll() }
+  })
+
+  test("cancelling a switch to another account does not trigger a handoff or mark mixed when returning", async () => {
+    const store = new Map<string, unknown>()
+    const ctx = makeCtx(store)
+    const sent: [string, string][] = []
+    const make = (id: string) => new SessionBridgeManager(ctx, "/tmp/acp-test-dir", {
+      account: id === "main" ? undefined : { id, name: id, home: `/acct/${id}` },
+      createProc: () => ({ isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: `private-${id}` }), setModel: async () => {}, setMode: async () => {},
+        closeSession: async () => {}, dispose: async () => {}, notifyCancel: () => {},
+        prompt: async (sid: string, blocks: any[]) => {
+          sent.push([sid, blocks.at(-1).text]); return { stopReason: "end_turn" }
+        },
+      } as any),
+    })
+    // Simulate OpenCode's context hook + per-provider metadata filtering.
+    const prepareForProvider = (rawHistory: any[], providerID: string) => {
+      const cloned = structuredClone(rawHistory)
+      sanitizeForAcpModel(cloned, providerID)
+      return cloned.map((m: any) => {
+        if (m.role !== "assistant") return m
+        return {
+          ...m,
+          content: m.content.map((p: any) => {
+            const opts = p.providerOptions?.[providerID]
+            const next = { ...p }
+            delete next.providerOptions
+            delete next.providerMetadata
+            if (opts !== undefined) next.providerOptions = { [providerID]: opts }
+            return next
+          }),
+        }
+      })
+    }
+    const main = make("main"), work = make("work")
+    const history: any[] = []
+    const runTurn = async (b: SessionBridgeManager, text?: string, tool?: any) => {
+      b.updateContextSnapshot("ses-cancel-return", { agent: "build", hasQuestionTool: true })
+      if (text !== undefined) history.push({ role: "user", content: [{ type: "text", text }] })
+      if (tool !== undefined) history.push(tool)
+      const prompt = prepareForProvider(history, b.providerID)
+      const { stream } = await b.createLanguageModel("gemini-4-neon").doStream({
+        prompt,
+        headers: { "x-opencode-session-id": "ses-cancel-return", "x-opencode-request-kind": "primary" },
+      } as any)
+      const parts = await readAll(stream)
+      const reply = parts.filter(p => p.type === "text-delta").map(p => p.delta).join("") || "ok"
+      const call = parts.find(p => p.type === "tool-call")
+      const meta = parts.at(-1).providerMetadata
+      // Omit providerOptions on the client tool-call to match OpenCode's ToolPart round-trip.
+      const content: any[] = [{ type: "text", text: reply, providerOptions: meta }]
+      if (call) content.push({ type: "tool-call", toolCallId: call.toolCallId, toolName: call.toolName, input: call.input })
+      history.push({ role: "assistant", content })
+      return { parts, reply, call }
+    }
+    try {
+      await runTurn(main, "first main task")
+      expect(sent).toEqual([["private-main", "first main task"]])
+
+      // Switch to work, enter Edit summary, then Cancel.
+      const previewTurn = await runTurn(work, "oops wrong account")
+      expect(previewTurn.call).toBeDefined()
+      const q1 = JSON.parse(previewTurn.call.input).questions[0].question
+      const editTurn = await runTurn(work, undefined, {
+        role: "tool",
+        content: [{
+          type: "tool-result", toolName: "question", toolCallId: previewTurn.call.toolCallId,
+          output: { type: "text", value: `User has answered your questions: "${q1}"="Edit summary". You can now continue with the user's answers in mind.` },
+        }],
+      })
+      expect(JSON.parse(editTurn.call.input).questions[0].options).toEqual([])
+      const q2 = JSON.parse(editTurn.call.input).questions[0].question
+      const cancelTurn = await runTurn(work, undefined, {
+        role: "tool",
+        content: [{
+          type: "tool-result", toolName: "question", toolCallId: editTurn.call.toolCallId,
+          output: { type: "text", value: `User has answered your questions: "${q2}"="Cancel". You can now continue with the user's answers in mind.` },
+        }],
+      })
+      expect(cancelTurn.reply).toContain("cancelled")
+      expect(sent).toHaveLength(1)
+
+      // Return to main: must continue seamlessly without a handoff or mixed flag.
+      const back = await runTurn(main, "continue on main")
+      expect(back.call).toBeUndefined()
+      expect(sent).toEqual([["private-main", "first main task"], ["private-main", "continue on main"]])
+      expect(store.get("antigravity-acp:mixed:ses-cancel-return")).toBeUndefined()
+
+      // Sanity check: sanitizeForAcpModel never copies `acp: true` across accounts.
+      const foreignAcp = [{ role: "assistant", content: [{ type: "text", text: "from work", providerOptions: { "oc-agy-work": { acp: true } } }] }]
+      sanitizeForAcpModel(foreignAcp, "oc-agy")
+      expect((foreignAcp[0].content[0].providerOptions as any)["oc-agy"]).toBeUndefined()
+
+      // A handoff tool-call without any localStatus part is NOT treated as local status.
+      expect(isLocalStatusMessage({
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "handoff_1234", toolName: "question", input: "{}" }],
+      } as any)).toBe(false)
+    } finally { await Promise.all([main.disposeAll(), work.disposeAll()]) }
+  })
+
+  test("draftReview and confirmation strip <system-update>, preserve prior request across cancels, and handle edge inputs", () => {
+    const bigSystemUpdate = `<system-update>\n${"x".repeat(4500)}\n</system-update>`
+    const emojiPad = "a".repeat(448) + "🚀tail"
+    const prompt: any[] = [
+      { role: "user", content: [{ type: "text", text: emojiPad }] },
+      { role: "assistant", content: [{ type: "text", text: "Real GPT reply" }] },
+      { role: "user", content: [{ type: "text", text: "<system-update>\nopenchamber.memory secret\n</system-update>" }] },
+      { role: "user", content: [{ type: "text", text: "cancelled attempt" }] },
+      { role: "assistant", content: [{ type: "text", text: "Antigravity request cancelled." }] },
+      { role: "user", content: [{ type: "text", text: bigSystemUpdate }, { type: "text", text: "Handoff the billing module" }] },
+    ]
+    const draft = draftReview(prompt as any)
+    expect(draft).toBeDefined()
+    expect(draft!.request).toBe("Handoff the billing module")
+    expect(draft!.text).toContain("Prior reply (context only): Real GPT reply")
+    expect(draft!.text).not.toContain("openchamber.memory")
+    expect(draft!.text).not.toContain("cancelled attempt")
+    expect(draft!.text).not.toContain("Antigravity request cancelled")
+    expect(draft!.text).not.toMatch(/[\uD800-\uDBFF]…/) // no split surrogate pair
+
+    // Text-fallback confirmation handles injected <system-update> part, case-insensitive prefix, and cleans BiDi chars.
+    const confirmPrompt: any[] = [
+      { role: "user", content: [{ type: "text", text: bigSystemUpdate }, { type: "text", text: `Handoff ${draft!.code}: Clean\u202e edit` }] },
+    ]
+    expect(confirmation(confirmPrompt as any, draft!)).toBe("Clean  edit")
+  })
+
+  test("handoff guards cooldown before review, keeps owner/mixed intact on setup failure, and handles edit/expiry/model errors", async () => {
+    const store = new Map<string, unknown>()
+    const ctx = makeCtx(store)
+    let failAuth = false
+    const sent: string[] = []
+    const make = (id: string) => new SessionBridgeManager(ctx, "/tmp/acp-test-dir", {
+      account: id === "main" ? undefined : { id, name: id === "work" ? "Work" : id, home: `/acct/${id}` },
+      createProc: () => ({ isClosed: false, initialize: async () => ({}),
+        authenticate: async () => { if (failAuth) throw new Error("No browser is available here") },
+        newSession: async () => ({ sessionId: `private-${id}` }), setModel: async () => {}, setMode: async () => {},
+        closeSession: async () => {}, dispose: async () => {}, notifyCancel: () => {},
+        prompt: async (_sid: string, blocks: any[]) => {
+          sent.push(blocks.at(-1).text); return { stopReason: "end_turn" }
+        },
+      } as any),
+    })
+    const main = make("main"), work = make("work")
+    try {
+      // 1. Main owns ses-fail; switching to signed-out Work must NOT overwrite owner or set mixed.
+      await readAll((await main.createLanguageModel("gemini-4-neon").doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "on main" }] }],
+        headers: { "x-opencode-session-id": "ses-fail", "x-opencode-request-kind": "primary" },
+      } as any)).stream)
+      expect(store.get("antigravity-acp:owner:ses-fail")).toBe("oc-agy")
+
+      failAuth = true
+      work.updateContextSnapshot("ses-fail", { agent: "build", hasQuestionTool: true })
+      const pFail: any[] = [
+        { role: "user", content: [{ type: "text", text: "on main" }] },
+        { role: "assistant", content: [{ type: "text", text: "main reply" }] },
+        { role: "user", content: [{ type: "text", text: "try work" }] },
+      ]
+      const first = await readAll((await work.createLanguageModel("gemini-4-neon").doStream({
+        prompt: pFail,
+        headers: { "x-opencode-session-id": "ses-fail", "x-opencode-request-kind": "primary", "x-opencode-variant": "high" },
+      } as any)).stream)
+      const call = first.find((p: any) => p.type === "tool-call")
+      const q = JSON.parse(call.input).questions[0].question
+      expect(q).toContain("Antigravity (Work)")
+      expect(q).toContain("high")
+      pFail.push(
+        { role: "assistant", content: [call] },
+        { role: "tool", content: [{ type: "tool-result", toolName: "question", toolCallId: call.toolCallId,
+          output: { type: "text", value: `User has answered your questions: "${q}"="Continue with summary". You can now continue with the user's answers in mind.` } }] },
+      )
+      const failed = await readAll((await work.createLanguageModel("gemini-4-neon").doStream({
+        prompt: pFail,
+        headers: { "x-opencode-session-id": "ses-fail", "x-opencode-request-kind": "primary", "x-opencode-variant": "high" },
+      } as any)).stream)
+      expect(failed.find((p: any) => p.type === "text-delta").delta).toContain('oc-agy login "Work"')
+      expect(store.get("antigravity-acp:owner:ses-fail")).toBe("oc-agy")
+      expect(store.get("antigravity-acp:mixed:ses-fail")).toBeUndefined()
+      failAuth = false
+
+      // 2. Cooldown blocks BEFORE showing a handoff review.
+      work.updateContextSnapshot("ses-cool", { agent: "build", hasQuestionTool: true })
+      ;(work as any).tripCircuitBreaker("quota", "gemini")
+      const cool = await readAll((await work.createLanguageModel("gemini-4-neon").doStream({
+        prompt: [{ role: "assistant", content: [{ type: "text", text: "gpt" }] }, { role: "user", content: [{ type: "text", text: "go" }] }],
+        headers: { "x-opencode-session-id": "ses-cool", "x-opencode-request-kind": "primary" },
+      } as any)).stream)
+      expect(cool.at(-1).finishReason.raw).toBe("circuit_open")
+      expect(cool.find((p: any) => p.type === "tool-call")).toBeUndefined()
+      ;(work as any).cooldownsByBucket.clear()
+
+      // 3. Invalid owner does not loop into review.
+      store.set("antigravity-acp:owner:ses-bad", "corrupt-owner")
+      const bad = await readAll((await main.createLanguageModel("gemini-4-neon").doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+        headers: { "x-opencode-session-id": "ses-bad", "x-opencode-request-kind": "primary" },
+      } as any)).stream)
+      expect(bad.find((p: any) => p.type === "text-delta").delta).toBe(FOREIGN_HISTORY_MESSAGE)
+
+      // 4. Native edit over 4,000 chars re-prompts with feedback instead of cancelling; model/variant mismatch explains why.
+      main.updateContextSnapshot("ses-ux", { agent: "build", hasQuestionTool: true })
+      const uxPrompt: any[] = [{ role: "assistant", content: [{ type: "text", text: "gpt" }] }, { role: "user", content: [{ type: "text", text: "ship it" }] }]
+      const stepUx = async (variant = "low") => readAll((await main.createLanguageModel("gemini-4-neon").doStream({
+        prompt: uxPrompt,
+        headers: { "x-opencode-session-id": "ses-ux", "x-opencode-request-kind": "primary", "x-opencode-variant": variant },
+      } as any)).stream)
+      const p1 = await stepUx("low")
+      const c1 = p1.find((p: any) => p.type === "tool-call")
+      const q1 = JSON.parse(c1.input).questions[0].question
+      uxPrompt.push(
+        { role: "assistant", content: [c1] },
+        { role: "tool", content: [{ type: "tool-result", toolName: "question", toolCallId: c1.toolCallId,
+          output: { type: "text", value: `User has answered your questions: "${q1}"="Edit summary". You can now continue with the user's answers in mind.` } }] },
+      )
+      const p2 = await stepUx("low")
+      const c2 = p2.find((p: any) => p.type === "tool-call")
+      const q2 = JSON.parse(c2.input).questions[0].question
+      uxPrompt.push(
+        { role: "assistant", content: [c2] },
+        { role: "tool", content: [{ type: "tool-result", toolName: "question", toolCallId: c2.toolCallId,
+          output: { type: "text", value: `User has answered your questions: "${q2}"="${"z".repeat(4001)}". You can now continue with the user's answers in mind.` } }] },
+      )
+      const p3 = await stepUx("low")
+      expect(p3.find((p: any) => p.type === "text-delta").delta).toContain("4,000")
+      expect(p3.at(-1).finishReason.unified).toBe("tool-calls")
+      const c3 = p3.find((p: any) => p.type === "tool-call")
+      const q3 = JSON.parse(c3.input).questions[0].question
+      uxPrompt.push(
+        { role: "assistant", content: [c3] },
+        { role: "tool", content: [{ type: "tool-result", toolName: "question", toolCallId: c3.toolCallId,
+          output: { type: "text", value: `User has answered your questions: "${q3}"="short summary". You can now continue with the user's answers in mind.` } }] },
+      )
+      // Variant changed before submitting: explains model changed instead of silent cancel.
+      const mismatch = await stepUx("high")
+      expect(mismatch.find((p: any) => p.type === "text-delta").delta).toContain("selected model changed")
+
+      // 4b. If hasQuestionTool disappears during edit, falls back to text preview instead of emitting a tool-call.
+      main.updateContextSnapshot("ses-noq", { agent: "build", hasQuestionTool: true })
+      const noqPrompt: any[] = [{ role: "assistant", content: [{ type: "text", text: "gpt" }] }, { role: "user", content: [{ type: "text", text: "deploy" }] }]
+      const noqStep = async () => readAll((await main.createLanguageModel("gemini-4-neon").doStream({
+        prompt: noqPrompt,
+        headers: { "x-opencode-session-id": "ses-noq", "x-opencode-request-kind": "primary" },
+      } as any)).stream)
+      const n1 = await noqStep()
+      const nc1 = n1.find((p: any) => p.type === "tool-call")
+      const nq1 = JSON.parse(nc1.input).questions[0].question
+      noqPrompt.push(
+        { role: "assistant", content: [nc1] },
+        { role: "tool", content: [{ type: "tool-result", toolName: "question", toolCallId: nc1.toolCallId,
+          output: { type: "text", value: `User has answered your questions: "${nq1}"="Edit summary". You can now continue with the user's answers in mind.` } }] },
+      )
+      main.updateContextSnapshot("ses-noq", { agent: "build", hasQuestionTool: false })
+      const n2 = await noqStep()
+      expect(n2.find((p: any) => p.type === "tool-call")).toBeUndefined()
+      expect(n2.find((p: any) => p.type === "text-delta").delta).toMatch(/handoff [a-f0-9]{12}/)
+
+      // 4c. Expired native review gives a clear expiry message.
+      main.updateContextSnapshot("ses-exp", { agent: "build", hasQuestionTool: true })
+      const expPrompt: any[] = [{ role: "assistant", content: [{ type: "text", text: "gpt" }] }, { role: "user", content: [{ type: "text", text: "run" }] }]
+      const e1 = await readAll((await main.createLanguageModel("gemini-4-neon").doStream({
+        prompt: expPrompt,
+        headers: { "x-opencode-session-id": "ses-exp", "x-opencode-request-kind": "primary" },
+      } as any)).stream)
+      const ec1 = e1.find((p: any) => p.type === "tool-call")
+      const eq1 = JSON.parse(ec1.input).questions[0].question
+      ;(main as any).sessions.get("ses-exp").review.expires = Date.now() - 1
+      expPrompt.push(
+        { role: "assistant", content: [ec1] },
+        { role: "tool", content: [{ type: "tool-result", toolName: "question", toolCallId: ec1.toolCallId,
+          output: { type: "text", value: `User has answered your questions: "${eq1}"="Continue with summary". You can now continue with the user's answers in mind.` } }] },
+      )
+      const e2 = await readAll((await main.createLanguageModel("gemini-4-neon").doStream({
+        prompt: expPrompt,
+        headers: { "x-opencode-session-id": "ses-exp", "x-opencode-request-kind": "primary" },
+      } as any)).stream)
+      expect(e2.find((p: any) => p.type === "text-delta").delta).toContain("Handoff review expired")
+
+      // 5. handleInterrupt clears pending review; stale review does not hijack "cancel".
+      const pInt = await readAll((await main.createLanguageModel("gemini-4-neon").doStream({
+        prompt: [{ role: "assistant", content: [{ type: "text", text: "gpt" }] }, { role: "user", content: [{ type: "text", text: "go" }] }],
+        headers: { "x-opencode-session-id": "ses-int", "x-opencode-request-kind": "primary" },
+      } as any)).stream)
+      expect(pInt.find((p: any) => p.type === "text-delta").delta).toContain("Review before sending")
+      await main.handleInterrupt("ses-int", "user stop")
+      const afterInt = await readAll((await main.createLanguageModel("gemini-4-neon").doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "cancel" }] }],
+        headers: { "x-opencode-session-id": "ses-int", "x-opencode-request-kind": "primary" },
+      } as any)).stream)
+      expect(afterInt.at(-1).finishReason.raw).toBe("end_turn")
+      expect(sent.at(-1)).toBe("cancel")
+
+      // 6. allowReplay fails closed (no replay, no thrown error) if mixed storage read rejects.
+      let failMixedGet = false
+      const flakyCtx = {
+        ...ctx,
+        storage: {
+          ...ctx.storage,
+          get: (k: string) =>
+            failMixedGet && k === "antigravity-acp:mixed:ses-flaky"
+              ? Effect.fail(new Error("storage down"))
+              : Effect.succeed(store.get(k)),
+        },
+      } as any
+      const flakySent: string[] = []
+      const flaky = new SessionBridgeManager(flakyCtx, "/tmp/acp-test-dir", {
+        createProc: () => ({ isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: `private-flaky-${flakySent.length}` }), setModel: async () => {}, setMode: async () => {},
+          closeSession: async () => {}, dispose: async () => {}, notifyCancel: () => {},
+          prompt: async (_sid: string, blocks: any[]) => {
+            flakySent.push(blocks.map(b => b.text).join("\n")); return { stopReason: "end_turn" }
+          },
+        } as any),
+      })
+      try {
+        const lm = flaky.createLanguageModel("gemini-4-neon")
+        await readAll((await lm.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "first" }] }],
+          headers: { "x-opencode-session-id": "ses-flaky", "x-opencode-request-kind": "primary" },
+        } as any)).stream)
+        failMixedGet = true
+        await readAll((await lm.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "edited first" }] }],
+          headers: { "x-opencode-session-id": "ses-flaky", "x-opencode-request-kind": "primary" },
+        } as any)).stream)
+        expect(flakySent.at(-1)).toBe("edited first")
+        expect(flakySent.at(-1)).not.toContain("<earlier_conversation>")
+      } finally {
+        await flaky.disposeAll()
+      }
+    } finally { await Promise.all([main.disposeAll(), work.disposeAll()]) }
   })
 
   test("a signed-out account says how to sign in", async () => {

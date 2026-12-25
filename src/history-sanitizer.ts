@@ -145,14 +145,24 @@ export function sanitizeForAcpModel(messages: any[], providerID?: string): void 
     if (!msg || !Array.isArray(msg.content)) continue
 
     // OpenCode only forwards provider metadata matching the selected model.
-    // Copy the previous ID's metadata to the new ID for the same account.
+    // Copy the previous ID's metadata to the new ID for the same account, and
+    // preserve local-only status markers across Antigravity accounts (never
+    // `acp: true`) so cancelled/local notices from another account are not
+    // mistaken for substantive foreign replies.
     if (providerID && accountId && msg.role === "assistant") {
       for (const holder of [msg, ...msg.content]) {
         for (const field of ["providerMetadata", "providerOptions"]) {
           const record = holder?.[field]
           if (!record || typeof record !== "object" || record[providerID] !== undefined) continue
-          const previous = Object.keys(record).find((key) => accountIdOfProvider(key) === accountId)
-          if (previous) holder[field] = { ...record, [providerID]: record[previous] }
+          const sameAccount = Object.keys(record).find((key) => accountIdOfProvider(key) === accountId)
+          if (sameAccount) {
+            holder[field] = { ...record, [providerID]: record[sameAccount] }
+            continue
+          }
+          const localKey = Object.keys(record).find(
+            (key) => isAntigravityProvider(key) && record[key]?.localStatus === true && record[key]?.acp !== true,
+          )
+          if (localKey) holder[field] = { ...record, [providerID]: { localStatus: true } }
         }
       }
     }
@@ -574,8 +584,24 @@ export function isLocalStatusMessage(msg: LanguageModelV3Prompt[number]): boolea
     const meta = antigravityEntry(holder.providerMetadata) ?? antigravityEntry(holder.providerOptions)
     return !!meta && typeof meta === "object" && (meta as any).localStatus === true
   }
+  const isHandoffQuestionCall = (part: any): boolean =>
+    part?.type === "tool-call" &&
+    (part.toolName ?? part.name) === "question" &&
+    typeof (part.toolCallId ?? part.id) === "string" &&
+    String(part.toolCallId ?? part.id).startsWith("handoff_")
   if (msg.role !== "assistant") return false
-  return check(msg) || (msg.content.length > 0 && msg.content.every(check))
+  if (check(msg)) return true
+  if (msg.content.length === 0) return false
+  let sawLocal = false
+  for (const part of msg.content) {
+    if (check(part)) {
+      sawLocal = true
+      continue
+    }
+    if (isHandoffQuestionCall(part)) continue
+    return false
+  }
+  return sawLocal
 }
 
 /**
