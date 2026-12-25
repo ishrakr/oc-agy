@@ -2,11 +2,11 @@
 
 Versions of the plugin (`package.json`). The OpenChamber quota extension has its own version, noted where it changed.
 
-## Unreleased
-
-- Approve, edit, skip or cancel handoff summaries with OpenCode's question tool. Clients without that tool still get a confirmation code.
+## 0.10.0 (2026-12-25)
 
 - Switch into Antigravity from another provider or account in the same visible chat. Review, replace or cancel the proposed handoff. Each account retains its own conversation, and mixed chats skip history replay on rewind.
+- Approve, edit, skip or cancel handoff summaries with OpenCode's native question tool. Clients without that tool still get a confirmation code.
+- Hardened handoffs: preserve local-only status markers across accounts so cancelled switches don't trigger spurious handoffs, strip host `<system-update>` / `<system-reminder>` blocks from handoff excerpts and confirmations, check cooldown/busy before review, defer ownership/mixed persistence until setup succeeds, and surface clear feedback on invalid edits, expiry or model changes.
 
 ## 0.9.1 (2026-12-24)
 
